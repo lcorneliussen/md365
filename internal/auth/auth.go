@@ -184,6 +184,9 @@ func refreshTokenContextLocked(ctx context.Context, cfg *config.Config, account 
 	if err != nil {
 		return fmt.Errorf("no token found for account '%s'", account)
 	}
+	if strings.TrimSpace(token.RefreshToken) == "" {
+		return fmt.Errorf("no refresh token found for account '%s'", account)
+	}
 
 	// Sanitize scope: remove .default when specific scopes are present
 	cleanScope := mergeScopes(parseScopes(token.Scope))
@@ -211,38 +214,60 @@ func refreshTokenContextLocked(ctx context.Context, cfg *config.Config, account 
 		return fmt.Errorf("failed to read response: %w", err)
 	}
 
-	var tokenResp TokenResponse
-	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
+	newToken, err := validatedRefreshToken(resp.StatusCode, body, token, time.Now())
+	if err != nil {
+		return err
 	}
 
-	if tokenResp.Error != "" {
-		return fmt.Errorf("error refreshing token: %s - %s", tokenResp.Error, tokenResp.ErrorDesc)
-	}
-
-	// Save new token - use granted scopes from response, fallback to existing if not provided
-	grantedScope := tokenResp.Scope
-	if grantedScope == "" {
-		grantedScope = token.Scope
-	}
-
-	refreshToken := tokenResp.RefreshToken
-	if refreshToken == "" {
-		refreshToken = token.RefreshToken
-	}
-	newToken := Token{
-		AccessToken:  tokenResp.AccessToken,
-		RefreshToken: refreshToken,
-		ExpiresOn:    time.Now().Unix() + int64(tokenResp.ExpiresIn),
-		Scope:        grantedScope,
-	}
-
-	if err := saveToken(account, &newToken); err != nil {
+	// Do not touch the stored token until the complete response has been
+	// validated. A timeout, proxy error, malformed JSON, or incomplete OAuth
+	// response must leave the last known-good token intact.
+	if err := saveToken(account, newToken); err != nil {
 		return fmt.Errorf("failed to save token: %w", err)
 	}
 
 	fmt.Fprintln(os.Stderr, "Token refreshed successfully")
 	return nil
+}
+
+func validatedRefreshToken(statusCode int, body []byte, current *Token, now time.Time) (*Token, error) {
+	var tokenResp TokenResponse
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return nil, fmt.Errorf("failed to parse token refresh response: %w", err)
+	}
+
+	if tokenResp.Error != "" {
+		return nil, fmt.Errorf("error refreshing token: %s - %s", tokenResp.Error, tokenResp.ErrorDesc)
+	}
+	if statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("token refresh failed with HTTP status %d", statusCode)
+	}
+	if strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, fmt.Errorf("invalid token refresh response: missing access_token")
+	}
+	if tokenResp.ExpiresIn <= 0 {
+		return nil, fmt.Errorf("invalid token refresh response: expires_in must be positive")
+	}
+
+	grantedScope := tokenResp.Scope
+	if grantedScope == "" {
+		grantedScope = current.Scope
+	}
+
+	refreshToken := tokenResp.RefreshToken
+	if refreshToken == "" {
+		refreshToken = current.RefreshToken
+	}
+	if strings.TrimSpace(refreshToken) == "" {
+		return nil, fmt.Errorf("invalid token refresh response: missing refresh_token")
+	}
+
+	return &Token{
+		AccessToken:  tokenResp.AccessToken,
+		RefreshToken: refreshToken,
+		ExpiresOn:    now.Unix() + int64(tokenResp.ExpiresIn),
+		Scope:        grantedScope,
+	}, nil
 }
 
 // Login performs device code flow authentication

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lcorneliussen/md365/internal/config"
 )
@@ -76,6 +77,69 @@ func TestRefreshLockSerializesAccountAndHonorsCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseAgain()
+}
+
+func TestValidatedRefreshTokenRejectsIncompleteResponses(t *testing.T) {
+	current := &Token{
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+		ExpiresOn:    100,
+		Scope:        "User.Read offline_access",
+	}
+	now := time.Unix(1_700_000_000, 0)
+
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantError  string
+	}{
+		{name: "malformed JSON", statusCode: http.StatusOK, body: "not-json", wantError: "failed to parse"},
+		{name: "provider error", statusCode: http.StatusBadRequest, body: `{"error":"invalid_grant","error_description":"expired"}`, wantError: "invalid_grant"},
+		{name: "HTTP error", statusCode: http.StatusBadGateway, body: `{}`, wantError: "HTTP status 502"},
+		{name: "missing access token", statusCode: http.StatusOK, body: `{"expires_in":3600}`, wantError: "missing access_token"},
+		{name: "missing expiry", statusCode: http.StatusOK, body: `{"access_token":"new"}`, wantError: "expires_in must be positive"},
+		{name: "negative expiry", statusCode: http.StatusOK, body: `{"access_token":"new","expires_in":-1}`, wantError: "expires_in must be positive"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token, err := validatedRefreshToken(tt.statusCode, []byte(tt.body), current, now)
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("error = %v, want containing %q", err, tt.wantError)
+			}
+			if token != nil {
+				t.Fatalf("token = %#v, want nil", token)
+			}
+		})
+	}
+}
+
+func TestValidatedRefreshTokenPreservesRotatableFields(t *testing.T) {
+	current := &Token{
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+		ExpiresOn:    100,
+		Scope:        "User.Read offline_access",
+	}
+	now := time.Unix(1_700_000_000, 0)
+
+	token, err := validatedRefreshToken(http.StatusOK, []byte(`{"access_token":"new-access-token","expires_in":3600}`), current, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token.AccessToken != "new-access-token" {
+		t.Fatalf("access token = %q", token.AccessToken)
+	}
+	if token.RefreshToken != current.RefreshToken {
+		t.Fatalf("refresh token = %q, want existing token", token.RefreshToken)
+	}
+	if token.Scope != current.Scope {
+		t.Fatalf("scope = %q, want existing scope", token.Scope)
+	}
+	if token.ExpiresOn != now.Unix()+3600 {
+		t.Fatalf("expires_on = %d, want %d", token.ExpiresOn, now.Unix()+3600)
+	}
 }
 
 func TestAuthCodeCallbackHandler(t *testing.T) {
