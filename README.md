@@ -131,6 +131,8 @@ md365 teams files --account work --team-id <team-id> --channel-id <channel-id>
 md365 onedrive list --account work
 md365 onedrive list --account work --path "Projects/Current"
 md365 onedrive list --account work --item-id <folder-item-id>
+md365 onedrive upload ./invoice.pdf --account work --path "Invoices/2026"
+md365 onedrive upload ./report.pdf --account work --path "Projects/Current" --name "Q1.pdf" --conflict replace
 
 md365 files search "Jahresabschluss 2023" --account work
 
@@ -141,6 +143,8 @@ md365 sharepoint libraries --account work --team-id <team-id>
 md365 sharepoint list --account work --team-id <team-id>
 md365 sharepoint list --account work --site-id <site-id> --path "Projects/Current"
 md365 sharepoint list --account work --drive-id <drive-id>
+md365 sharepoint upload ./invoice.pdf --account work --drive-id <drive-id> \
+  --path "Verwaltung/Buchhaltung/AR 2026"
 
 md365 mail send --account work \         # Send mail via API
   --to "colleague@company.com" \
@@ -156,7 +160,15 @@ md365 auth status                        # Token status
 
 `sharepoint list --team-id` and `--site-id` browse the default document
 library. Use `sharepoint libraries` to discover additional libraries such as
-`Datenraum`, then pass the returned ID to `sharepoint list --drive-id`.
+`Datenraum`, then pass the returned ID to `sharepoint list --drive-id` or
+`sharepoint upload --drive-id`. Folder destinations use `--path` from the
+library root (for example `Verwaltung/Buchhaltung/AR 2026`) or `--item-id`.
+`onedrive upload` and `sharepoint upload` send files through Microsoft Graph
+(simple PUT under 4 MiB, resumable upload session above that). `--conflict`
+defaults to `fail`; `replace` and `rename` are also supported. These write
+commands need `Files.ReadWrite` (OneDrive) or `Files.ReadWrite.All`
+(SharePoint); grant them with
+`md365 auth login --account work --feature files-write`.
 `files search` searches all visible OneDrive and SharePoint content and returns
 stable item, drive, and site IDs for follow-up commands.
 
@@ -296,9 +308,9 @@ md365 auth explain --account work
 ```
 
 Available feature bundles currently include `mail-read`, `mail-manage`,
-`mail-send`, `calendar-read`, `calendar`, `teams-read`, `files-read`, `loop-read`, and
-`sync`. Raw `--scope`/`--scopes` flags remain available as an expert escape
-hatch.
+`mail-send`, `calendar-read`, `calendar`, `teams-read`, `files-read`,
+`files-write`, `loop-read`, and `sync`. Raw `--scope`/`--scopes` flags remain
+available as an expert escape hatch.
 
 md365 ships with a built-in public-client app registration — no Microsoft Entra
 setup is needed for personal use. A native-app client ID identifies the app; it

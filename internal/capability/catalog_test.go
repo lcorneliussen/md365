@@ -91,6 +91,31 @@ func TestResolveFilesFeatureIncludesSharePointScope(t *testing.T) {
 	}
 }
 
+func TestResolveFilesWriteFeature(t *testing.T) {
+	plan, err := Resolve(nil, []string{"files-write"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Files.ReadWrite.All", "User.Read", "offline_access"}
+	if !reflect.DeepEqual(plan.Scopes, want) {
+		t.Fatalf("scopes = %#v, want %#v", plan.Scopes, want)
+	}
+	if len(plan.Commands) != 2 {
+		t.Fatalf("commands = %d, want 2", len(plan.Commands))
+	}
+	command, ok := findCommand("onedrive upload")
+	if !ok || !Allowed(command, []string{"Files.ReadWrite"}) {
+		t.Fatalf("onedrive upload capability = %#v allowed=%v", command, ok)
+	}
+	sharepoint, ok := findCommand("sharepoint upload")
+	if !ok || !Allowed(sharepoint, []string{"Files.ReadWrite.All"}) {
+		t.Fatalf("sharepoint upload capability = %#v allowed=%v", sharepoint, ok)
+	}
+	if Allowed(sharepoint, []string{"Files.ReadWrite"}) {
+		t.Fatal("Files.ReadWrite must not satisfy SharePoint upload")
+	}
+}
+
 func TestResolveLoopFeatureUsesFilesReadAll(t *testing.T) {
 	plan, err := Resolve(nil, []string{"loop-read"})
 	if err != nil {

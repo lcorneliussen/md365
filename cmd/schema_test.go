@@ -225,6 +225,20 @@ func TestSchemaPublishesOutputModesConstraintsAndFrameworkPolicy(t *testing.T) {
 	if len(sharepoint) != 2 || sharepoint[0].Kind != "exactly_one" || sharepoint[1].Kind != "mutually_exclusive" {
 		t.Fatalf("sharepoint list constraints = %#v", sharepoint)
 	}
+	upload := byPath["md365 sharepoint upload"]
+	if upload.Mutability != commandmeta.Write || !upload.DryRunSupported {
+		t.Fatalf("sharepoint upload contract = %#v", upload)
+	}
+	if !reflect.DeepEqual(upload.DelegatedPermissions, []string{"Files.ReadWrite.All"}) {
+		t.Fatalf("sharepoint upload permissions = %#v", upload.DelegatedPermissions)
+	}
+	if len(upload.Constraints) != 2 || upload.Constraints[0].Kind != "exactly_one" || upload.Constraints[1].Kind != "mutually_exclusive" {
+		t.Fatalf("sharepoint upload constraints = %#v", upload.Constraints)
+	}
+	onedriveUpload := byPath["md365 onedrive upload"]
+	if onedriveUpload.Mutability != commandmeta.Write || !reflect.DeepEqual(onedriveUpload.DelegatedPermissions, []string{"Files.ReadWrite"}) {
+		t.Fatalf("onedrive upload contract = %#v", onedriveUpload)
+	}
 	for _, path := range []string{"md365 cal delete", "md365 mail mark-read", "md365 mail archive", "md365 mail delete"} {
 		constraints := byPath[path].Constraints
 		if len(constraints) != 1 || constraints[0].Kind != "at_least_one" {

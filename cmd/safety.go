@@ -10,6 +10,7 @@ import (
 	"github.com/lcorneliussen/md365/internal/commandmeta"
 	"github.com/lcorneliussen/md365/internal/mail"
 	"github.com/lcorneliussen/md365/internal/output"
+	"github.com/lcorneliussen/md365/internal/storage"
 	"github.com/spf13/cobra"
 )
 
@@ -218,6 +219,62 @@ func buildDryRunPreview(path string, args []string, policy commandmeta.Policy) (
 		preview.Workload = "Outlook calendar"
 		preview.Operation = "delete_event"
 		preview.Operations = []dryRunOperation{{Method: "DELETE", Resource: "/me/events/{id}", Request: map[string]any{"event_id": id, "cached_event_file": file}}}
+	case "onedrive upload", "sharepoint upload":
+		if storageAccount == "" {
+			return dryRunPreview{}, usageError("--account is required")
+		}
+		if _, err := cfg.GetAccount(storageAccount); err != nil {
+			return dryRunPreview{}, err
+		}
+		if len(args) != 1 {
+			return dryRunPreview{}, usageError("upload requires exactly one LOCAL_FILE argument")
+		}
+		if storagePath != "" && storageItemID != "" {
+			return dryRunPreview{}, usageError("--path and --item-id are mutually exclusive")
+		}
+		request, err := storage.PlanUpload(storage.UploadOptions{
+			LocalPath:  args[0],
+			FolderPath: storagePath,
+			FolderID:   storageItemID,
+			RemoteName: storageRemoteName,
+			Conflict:   storageConflict,
+		})
+		if err != nil {
+			return dryRunPreview{}, err
+		}
+		preview.Workload = "OneDrive"
+		resource := "/me/drive/root:/{path}:/content"
+		if path == "sharepoint upload" {
+			preview.Workload = "SharePoint"
+			selectors := 0
+			for _, value := range []string{storageTeamID, storageSiteID, storageDriveID} {
+				if value != "" {
+					selectors++
+				}
+			}
+			if selectors != 1 {
+				return dryRunPreview{}, usageError("choose exactly one of --team-id, --site-id, or --drive-id")
+			}
+			switch {
+			case storageDriveID != "":
+				resource = "/drives/{drive-id}/root:/{path}:/content"
+				request["drive_id"] = storageDriveID
+			case storageTeamID != "":
+				resource = "/groups/{team-id}/drive/root:/{path}:/content"
+				request["team_id"] = storageTeamID
+			default:
+				resource = "/sites/{site-id}/drive/root:/{path}:/content"
+				request["site_id"] = storageSiteID
+			}
+		}
+		if request["upload_method"] == "resumable" {
+			resource = strings.Replace(resource, "/content", "/createUploadSession", 1)
+		}
+		preview.Operation = "upload_drive_item"
+		preview.Operations = []dryRunOperation{{Method: "PUT", Resource: resource, Request: request}}
+		if request["upload_method"] == "resumable" {
+			preview.Operations[0].Method = "POST"
+		}
 	default:
 		return dryRunPreview{}, apierr.Policy(fmt.Sprintf("--dry-run is not implemented for md365 %s", path))
 	}
@@ -230,6 +287,9 @@ func commandAccount(path string) string {
 	}
 	if strings.HasPrefix(path, "cal ") {
 		return calAccount
+	}
+	if strings.HasPrefix(path, "onedrive ") || strings.HasPrefix(path, "sharepoint ") {
+		return storageAccount
 	}
 	return ""
 }

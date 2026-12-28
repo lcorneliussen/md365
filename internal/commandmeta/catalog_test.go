@@ -34,7 +34,7 @@ func TestDryRunAndPromptingPoliciesAreExplicit(t *testing.T) {
 		}
 	}
 	sort.Strings(dryRun)
-	want := []string{"cal create", "cal delete", "mail archive", "mail delete", "mail draft", "mail mark-read", "mail send"}
+	want := []string{"cal create", "cal delete", "mail archive", "mail delete", "mail draft", "mail mark-read", "mail send", "onedrive upload", "sharepoint upload"}
 	if !reflect.DeepEqual(dryRun, want) {
 		t.Fatalf("dry-run commands = %#v, want %#v", dryRun, want)
 	}

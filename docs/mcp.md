@@ -60,8 +60,8 @@ error; the server never escalates consent interactively.
 
 Every tool has a generated JSON Schema for its input and structured result.
 The server has no tools for Outlook mail send/draft operations, calendar
-mutations, authentication, arbitrary command execution, or generic Microsoft
-Graph requests.
+mutations, OneDrive/SharePoint uploads, authentication, arbitrary command
+execution, or generic Microsoft Graph requests.
 
 Collection tools use bounded limits. `calendar_list` defaults to 100 events,
 accepts at most 1,000, stops following Outlook calendar-view pages when the

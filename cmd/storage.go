@@ -10,14 +10,16 @@ import (
 )
 
 var (
-	storageAccount   string
-	storagePath      string
-	storageItemID    string
-	storageTeamID    string
-	storageSiteID    string
-	storageDriveID   string
-	storageLimit     int
-	filesSearchLimit int
+	storageAccount     string
+	storagePath        string
+	storageItemID      string
+	storageTeamID      string
+	storageSiteID      string
+	storageDriveID     string
+	storageLimit       int
+	filesSearchLimit   int
+	storageConflict   string
+	storageRemoteName string
 )
 
 var filesCmd = &cobra.Command{
@@ -68,7 +70,7 @@ var filesSearchCmd = &cobra.Command{
 var oneDriveCmd = &cobra.Command{
 	Use:   "onedrive",
 	Short: "OneDrive commands",
-	Long:  "Browse files and folders in the signed-in user's OneDrive.",
+	Long:  "Browse and upload files in the signed-in user's OneDrive.",
 }
 
 var oneDriveListCmd = &cobra.Command{
@@ -95,10 +97,43 @@ var oneDriveListCmd = &cobra.Command{
 	},
 }
 
+var oneDriveUploadCmd = &cobra.Command{
+	Use:   "upload LOCAL_FILE",
+	Short: "Upload a local file to OneDrive",
+	Long: `Upload a local file into the signed-in user's OneDrive.
+
+Destination folder defaults to the drive root. Use --path for a folder path
+from the drive root, or --item-id for a stable folder item ID. Files larger
+than 4 MiB use a Microsoft Graph upload session automatically.
+
+Conflict handling defaults to fail. Use --conflict replace or rename to
+overwrite or keep both files when the remote name already exists.`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if storageAccount == "" {
+			return usageError("--account is required")
+		}
+		if storagePath != "" && storageItemID != "" {
+			return usageError("--path and --item-id are mutually exclusive")
+		}
+		uploaded, err := storage.UploadOneDrive(cfg, storageAccount, storage.UploadOptions{
+			LocalPath:  args[0],
+			FolderPath: storagePath,
+			FolderID:   storageItemID,
+			RemoteName: storageRemoteName,
+			Conflict:   storageConflict,
+		})
+		if err != nil {
+			return err
+		}
+		return writeUploadResult(cmd, uploaded, "onedrive")
+	},
+}
+
 var sharePointCmd = &cobra.Command{
 	Use:   "sharepoint",
 	Short: "SharePoint document library commands",
-	Long:  "Discover and browse SharePoint document libraries for a site or Microsoft Teams team.",
+	Long:  "Discover, browse, and upload to SharePoint document libraries for a site or Microsoft Teams team.",
 }
 
 var sharePointLibrariesCmd = &cobra.Command{
@@ -183,6 +218,50 @@ var sharePointListCmd = &cobra.Command{
 	},
 }
 
+var sharePointUploadCmd = &cobra.Command{
+	Use:   "upload LOCAL_FILE",
+	Short: "Upload a local file to a SharePoint document library",
+	Long: `Upload a local file into a SharePoint document library.
+
+Choose exactly one library selector: --team-id or --site-id for the default
+library, or --drive-id for a specific library returned by
+"sharepoint libraries". Destination folder defaults to the library root.
+Use --path for a folder path such as "Verwaltung/Buchhaltung/AR 2026", or
+--item-id for a stable folder item ID.
+
+Files larger than 4 MiB use a Microsoft Graph upload session automatically.
+Conflict handling defaults to fail.`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if storageAccount == "" {
+			return usageError("--account is required")
+		}
+		selectors := 0
+		for _, value := range []string{storageTeamID, storageSiteID, storageDriveID} {
+			if value != "" {
+				selectors++
+			}
+		}
+		if selectors != 1 {
+			return usageError("choose exactly one of --team-id, --site-id, or --drive-id")
+		}
+		if storagePath != "" && storageItemID != "" {
+			return usageError("--path and --item-id are mutually exclusive")
+		}
+		uploaded, err := storage.UploadSharePoint(cfg, storageAccount, storageTeamID, storageSiteID, storageDriveID, storage.UploadOptions{
+			LocalPath:  args[0],
+			FolderPath: storagePath,
+			FolderID:   storageItemID,
+			RemoteName: storageRemoteName,
+			Conflict:   storageConflict,
+		})
+		if err != nil {
+			return err
+		}
+		return writeUploadResult(cmd, uploaded, "sharepoint")
+	},
+}
+
 func printSearchResults(cmd *cobra.Command, values []storage.SearchResultInfo) {
 	for _, value := range values {
 		fmt.Fprintf(cmd.OutOrStdout(), "%d. %s  [%s]\n  item: %s", value.Rank, value.Name, value.Type, value.ID)
@@ -213,6 +292,48 @@ func addStorageListFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&storagePath, "path", "", "Folder path from drive root")
 	cmd.Flags().StringVar(&storageItemID, "item-id", "", "Folder item ID")
 	cmd.Flags().IntVar(&storageLimit, "limit", 100, "Maximum files and folders")
+}
+
+func addStorageUploadFlags(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&storageAccount, "account", "", "Account (required)")
+	cmd.Flags().StringVar(&storagePath, "path", "", "Destination folder path from drive root")
+	cmd.Flags().StringVar(&storageItemID, "item-id", "", "Destination folder item ID")
+	cmd.Flags().StringVar(&storageRemoteName, "name", "", "Remote file name (defaults to the local basename)")
+	cmd.Flags().StringVar(&storageConflict, "conflict", "fail", "Name conflict behavior: fail, replace, or rename")
+}
+
+func writeUploadResult(cmd *cobra.Command, uploaded *storage.UploadInfo, source string) error {
+	if writer.IsHuman() {
+		detail := uploaded.Type
+		if uploaded.Size > 0 {
+			detail = fmt.Sprintf("%s, %d bytes", detail, uploaded.Size)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Uploaded %s  [%s]\n", uploaded.Name, detail)
+		fmt.Fprintf(cmd.OutOrStdout(), "  item: %s", uploaded.ID)
+		if uploaded.DriveID != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "  drive: %s", uploaded.DriveID)
+		}
+		fmt.Fprintln(cmd.OutOrStdout())
+		if uploaded.WebURL != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "  url: %s\n", uploaded.WebURL)
+		}
+		if uploaded.ParentPath != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "  path: %s\n", uploaded.ParentPath)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "  method: %s  conflict: %s\n", uploaded.UploadMethod, uploaded.ConflictBehavior)
+		return nil
+	}
+	return writeOK(uploaded,
+		output.WithSummary(fmt.Sprintf("uploaded %s (%d bytes)", uploaded.Name, uploaded.Size)),
+		output.WithMeta("source", "graph"),
+		output.WithMeta("storage", source),
+		output.WithMeta("upload_method", uploaded.UploadMethod),
+		output.WithBreadcrumbs(output.Breadcrumb{
+			Action:      "browse_folder",
+			Command:     "md365 " + source + " list --account <name> --item-id <parent-folder-id>",
+			Description: "List the destination folder after upload",
+		}),
+	)
 }
 
 func writeStorageItems(cmd *cobra.Command, values []storage.ItemInfo, source string, options ...output.ResponseOption) error {
@@ -251,16 +372,22 @@ func init() {
 	filesCmd.AddCommand(filesSearchCmd)
 
 	addStorageListFlags(oneDriveListCmd)
-	oneDriveCmd.AddCommand(oneDriveListCmd)
+	addStorageUploadFlags(oneDriveUploadCmd)
+	oneDriveCmd.AddCommand(oneDriveListCmd, oneDriveUploadCmd)
 
 	addStorageListFlags(sharePointListCmd)
 	sharePointListCmd.Flags().StringVar(&storageTeamID, "team-id", "", "Microsoft Teams team/group ID")
 	sharePointListCmd.Flags().StringVar(&storageSiteID, "site-id", "", "SharePoint site ID")
 	sharePointListCmd.Flags().StringVar(&storageDriveID, "drive-id", "", "SharePoint document library drive ID")
 
+	addStorageUploadFlags(sharePointUploadCmd)
+	sharePointUploadCmd.Flags().StringVar(&storageTeamID, "team-id", "", "Microsoft Teams team/group ID")
+	sharePointUploadCmd.Flags().StringVar(&storageSiteID, "site-id", "", "SharePoint site ID")
+	sharePointUploadCmd.Flags().StringVar(&storageDriveID, "drive-id", "", "SharePoint document library drive ID")
+
 	sharePointLibrariesCmd.Flags().StringVar(&storageAccount, "account", "", "Account (required)")
 	sharePointLibrariesCmd.Flags().StringVar(&storageTeamID, "team-id", "", "Microsoft Teams team/group ID")
 	sharePointLibrariesCmd.Flags().StringVar(&storageSiteID, "site-id", "", "SharePoint site ID")
 	sharePointLibrariesCmd.Flags().IntVar(&storageLimit, "limit", 100, "Maximum document libraries")
-	sharePointCmd.AddCommand(sharePointListCmd, sharePointLibrariesCmd)
+	sharePointCmd.AddCommand(sharePointListCmd, sharePointLibrariesCmd, sharePointUploadCmd)
 }

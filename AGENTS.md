@@ -67,7 +67,7 @@ internal/
   graph/       # Microsoft Graph API client and types
   mail/        # Mail list, get, send
   loop/        # Microsoft Loop component discovery through Microsoft Search
-  storage/     # OneDrive/SharePoint browsing, library discovery, and tenant-wide file search
+  storage/     # OneDrive/SharePoint browsing, upload, library discovery, and tenant-wide file search
   sync/        # Sync engine, markdown file writer
   teams/       # Teams and channel browsing
 ```
@@ -78,5 +78,6 @@ internal/
 - **Frontmatter dates:** RFC3339 with local timezone offset (e.g. `+01:00` CET, `+02:00` CEST).
 - **Read source model:** Calendar and contacts default to the local Markdown cache for fast search/filter. `--no-cache` means bypass local files and read directly from Microsoft Graph without updating the cache.
 - **Structured responses:** JSON output uses a stable envelope with `ok`, `data`, optional `summary`, `meta`, and `breadcrumbs`. Breadcrumbs should point agents to natural next commands such as listing attachments after reading an email.
-- **File discovery:** `files search` uses Microsoft Search across all visible OneDrive and SharePoint content. `sharepoint list` without `--drive-id` browses only the default library; enumerate non-default libraries with `sharepoint libraries`, then browse them by returned drive ID.
+- **File discovery:** `files search` uses Microsoft Search across all visible OneDrive and SharePoint content. `sharepoint list` without `--drive-id` browses only the default library; enumerate non-default libraries with `sharepoint libraries`, then browse or upload with the returned drive ID.
+- **File upload:** `onedrive upload` and `sharepoint upload` push a local file to a destination folder (`--path` or `--item-id`). SharePoint addressing matches list/browse (`--team-id` / `--site-id` / `--drive-id`). Uploads use simple Graph PUT under 4 MiB and a resumable upload session above that. Default `--conflict` is `fail`.
 - **Loop discovery:** `loop search` constrains Microsoft Search to current `.loop` and legacy `.fluid` DriveItems. It can surface indexed OneDrive, SharePoint, and SharePoint Embedded content, but does not claim full Loop workspace/container enumeration.

@@ -78,8 +78,10 @@ var policies = map[string]Policy{
 	"teams channels":        {Mutability: Read, Effects: []string{"microsoft_graph_read"}},
 	"teams files":           {Mutability: Read, Effects: []string{"microsoft_graph_read"}},
 	"onedrive list":         {Mutability: Read, Effects: []string{"microsoft_graph_read"}},
+	"onedrive upload":       {Mutability: Write, DryRunSupported: true, Effects: []string{"microsoft_graph_write", "local_read"}},
 	"sharepoint libraries":  {Mutability: Read, Effects: []string{"microsoft_graph_read"}},
 	"sharepoint list":       {Mutability: Read, Effects: []string{"microsoft_graph_read"}},
+	"sharepoint upload":     {Mutability: Write, DryRunSupported: true, Effects: []string{"microsoft_graph_write", "local_read"}},
 	"files search":          {Mutability: Read, Effects: []string{"microsoft_graph_read", "microsoft_search"}},
 	"loop search":           {Mutability: Read, Effects: []string{"microsoft_graph_read", "microsoft_search"}},
 }
@@ -106,11 +108,18 @@ var constraints = map[string][]Constraint{
 	"mail mark-read":       {{Kind: "at_least_one", Description: "Provide message IDs as positional arguments or --id", Options: []InputOption{{Arguments: []string{"MESSAGE_ID"}}, {Flags: []string{"id"}}}}},
 	"mail archive":         {{Kind: "at_least_one", Description: "Provide message IDs as positional arguments or --id", Options: []InputOption{{Arguments: []string{"MESSAGE_ID"}}, {Flags: []string{"id"}}}}},
 	"mail delete":          {{Kind: "at_least_one", Description: "Provide message IDs as positional arguments or --id", Options: []InputOption{{Arguments: []string{"MESSAGE_ID"}}, {Flags: []string{"id"}}}}},
-	"onedrive list":        {{Kind: "mutually_exclusive", Description: "Browse by path or folder item ID", Options: []InputOption{{Flags: []string{"path"}}, {Flags: []string{"item-id"}}}}},
+	"onedrive list": {{Kind: "mutually_exclusive", Description: "Browse by path or folder item ID", Options: []InputOption{{Flags: []string{"path"}}, {Flags: []string{"item-id"}}}}},
+	"onedrive upload": {
+		{Kind: "mutually_exclusive", Description: "Choose the destination folder by path or folder item ID", Options: []InputOption{{Flags: []string{"path"}}, {Flags: []string{"item-id"}}}},
+	},
 	"sharepoint libraries": {{Kind: "exactly_one", Description: "Select a Microsoft 365 group/team or SharePoint site", Options: []InputOption{{Flags: []string{"team-id"}}, {Flags: []string{"site-id"}}}}},
 	"sharepoint list": {
 		{Kind: "exactly_one", Description: "Select a Microsoft 365 group/team, SharePoint site, or document library", Options: []InputOption{{Flags: []string{"team-id"}}, {Flags: []string{"site-id"}}, {Flags: []string{"drive-id"}}}},
 		{Kind: "mutually_exclusive", Description: "Browse by path or folder item ID", Options: []InputOption{{Flags: []string{"path"}}, {Flags: []string{"item-id"}}}},
+	},
+	"sharepoint upload": {
+		{Kind: "exactly_one", Description: "Select a Microsoft 365 group/team, SharePoint site, or document library", Options: []InputOption{{Flags: []string{"team-id"}}, {Flags: []string{"site-id"}}, {Flags: []string{"drive-id"}}}},
+		{Kind: "mutually_exclusive", Description: "Choose the destination folder by path or folder item ID", Options: []InputOption{{Flags: []string{"path"}}, {Flags: []string{"item-id"}}}},
 	},
 }
 
@@ -133,8 +142,10 @@ var flagRequirements = map[string]map[string]FlagRequirement{
 	"mail search":          {"account": {Required: true}},
 	"mail send":            {"account": {Required: true}, "subject": {Required: true}, "to": {Required: true}},
 	"onedrive list":        {"account": {Required: true}},
+	"onedrive upload":      {"account": {Required: true}},
 	"sharepoint libraries": {"account": {Required: true}},
 	"sharepoint list":      {"account": {Required: true}},
+	"sharepoint upload":    {"account": {Required: true}},
 	"teams channels":       {"account": {Required: true}, "team-id": {Required: true}},
 	"teams files":          {"account": {Required: true}, "channel-id": {Required: true}, "team-id": {Required: true}},
 	"teams list":           {"account": {Required: true}},
