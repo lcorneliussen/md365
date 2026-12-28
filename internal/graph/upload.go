@@ -153,7 +153,11 @@ func (c *Client) uploadDriveFile(prefix, folderItemID, folderPath, fileName stri
 	if size <= simpleUploadMaxBytes {
 		return c.simpleUpload(driveItemActionURL(prefix, folderItemID, folderPath, fileName, "content"), content, size, conflict)
 	}
-	return c.resumableUpload(driveItemActionURL(prefix, folderItemID, folderPath, fileName, "createUploadSession"), fileName, content, size, conflict)
+	sessionURL := driveItemActionURL(prefix, folderItemID, folderPath, fileName, "createUploadSession")
+	confirm := func(content io.ReaderAt, cause error) (*DriveItem, error) {
+		return c.confirmUpload(driveItemURL(prefix, folderItemID, folderPath, fileName), driveChildrenURL(prefix, folderItemID, folderPath), conflict, content, size, cause)
+	}
+	return c.resumableUpload(sessionURL, fileName, content, size, conflict, confirm)
 }
 
 func readExactly(content io.Reader, size int64) ([]byte, error) {
@@ -186,7 +190,9 @@ func (c *Client) simpleUpload(reqURL string, content io.Reader, size int64, conf
 	return parseDriveItemResponse(resp.body, "upload")
 }
 
-func (c *Client) resumableUpload(sessionURL, fileName string, content io.Reader, size int64, conflict ConflictBehavior) (*DriveItem, error) {
+type confirmUploadFunc func(content io.ReaderAt, cause error) (*DriveItem, error)
+
+func (c *Client) resumableUpload(sessionURL, fileName string, content io.Reader, size int64, conflict ConflictBehavior, confirm confirmUploadFunc) (*DriveItem, error) {
 	payload, err := json.Marshal(createUploadSessionRequest{Item: uploadSessionItem{
 		ConflictBehavior: conflict,
 		Name:             fileName,
@@ -206,7 +212,7 @@ func (c *Client) resumableUpload(sessionURL, fileName string, content io.Reader,
 		return nil, err
 	}
 
-	item, err := c.sendUploadChunks(session.UploadURL, content, size)
+	item, err := c.sendUploadChunks(session.UploadURL, content, size, confirm)
 	if err != nil {
 		c.cancelUploadSession(session.UploadURL)
 		return nil, err
@@ -229,7 +235,7 @@ func validateUploadURL(raw string) error {
 	return nil
 }
 
-func (c *Client) sendUploadChunks(uploadURL string, content io.Reader, size int64) (*DriveItem, error) {
+func (c *Client) sendUploadChunks(uploadURL string, content io.Reader, size int64, confirm confirmUploadFunc) (*DriveItem, error) {
 	readerAt, ok := content.(io.ReaderAt)
 	if !ok {
 		data, err := readExactly(content, size)
@@ -241,6 +247,7 @@ func (c *Client) sendUploadChunks(uploadURL string, content io.Reader, size int6
 
 	chunk := make([]byte, min(size, uploadChunkSize))
 	failures := 0
+	var ambiguous error
 	for offset := int64(0); offset < size; {
 		end := min(offset+uploadChunkSize, size)
 		part := chunk[:end-offset]
@@ -261,7 +268,16 @@ func (c *Client) sendUploadChunks(uploadURL string, content io.Reader, size int6
 			err = resp.err()
 		}
 		if err != nil {
-			if c.ctx.Err() != nil || failures >= uploadRetries || !retryableChunk(err) {
+			if c.ctx.Err() != nil {
+				return nil, err
+			}
+			if code := apierr.As(err).Code; end == size && (code == apierr.CodeNetwork || code == apierr.CodeRetryable) {
+				ambiguous = err
+			}
+			if ambiguous != nil && (resp.status == http.StatusNotFound || (failures >= uploadRetries && retryableChunk(err))) {
+				return confirm(readerAt, ambiguous)
+			}
+			if failures >= uploadRetries || !retryableChunk(err) {
 				return nil, err
 			}
 			failures++
@@ -270,15 +286,20 @@ func (c *Client) sendUploadChunks(uploadURL string, content io.Reader, size int6
 			}
 			next, statusErr := c.uploadSessionOffset(uploadURL, size)
 			if statusErr != nil {
+				if ambiguous != nil && !retryableChunk(statusErr) && c.ctx.Err() == nil {
+					return confirm(readerAt, ambiguous)
+				}
 				if resp.status == http.StatusRequestedRangeNotSatisfiable || !retryableChunk(statusErr) {
 					return nil, statusErr
 				}
 				continue
 			}
+			ambiguous = nil
 			offset = next
 			continue
 		}
 
+		ambiguous = nil
 		switch resp.status {
 		case http.StatusOK, http.StatusCreated:
 			return parseDriveItemResponse(resp.body, "upload")

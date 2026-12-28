@@ -253,7 +253,7 @@ func TestResumableUploadRetriesTransientFailures(t *testing.T) {
 }
 
 func TestResumableUploadFailuresCancelSession(t *testing.T) {
-	size := int64(simpleUploadMaxBytes + 1)
+	size := int64(uploadChunkSize + 1)
 	payload := make([]byte, size)
 	tests := []struct {
 		name     string
@@ -264,7 +264,7 @@ func TestResumableUploadFailuresCancelSession(t *testing.T) {
 		{"conflict", http.StatusConflict, `{"error":{"message":"exists"}}`, 1},
 		{"exhausted retries", http.StatusBadGateway, ``, uploadRetries + 1},
 		{"no progress", http.StatusAccepted, `{"nextExpectedRanges":["0-"]}`, 1},
-		{"missing item", http.StatusAccepted, `{}`, 1},
+		{"missing item", http.StatusAccepted, `{}`, 2},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
