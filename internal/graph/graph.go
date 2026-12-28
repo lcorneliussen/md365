@@ -20,6 +20,16 @@ const (
 	baseURL = "https://graph.microsoft.com/v1.0"
 )
 
+// apiBaseURL overrides the Graph root in tests. Production code leaves it empty.
+var apiBaseURL string
+
+func apiRoot() string {
+	if apiBaseURL != "" {
+		return apiBaseURL
+	}
+	return baseURL
+}
+
 // Client represents a Microsoft Graph API client
 type Client struct {
 	Token string

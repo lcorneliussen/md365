@@ -22,13 +22,14 @@ Use `md365` for Microsoft 365 calendar, contact, mail, Teams, OneDrive, SharePoi
   from OneDrive, SharePoint, and SharePoint Embedded, but it is not a complete
   Loop workspace/container inventory because direct container access requires
   an app-specific SharePoint Embedded guest permission grant.
-- Writes always go through Microsoft Graph: calendar create/delete and mail send.
+- Writes always go through Microsoft Graph: calendar create/delete, mail send,
+  and OneDrive/SharePoint uploads.
 - Cross-tenant guards use configured account domains. Do not bypass them with `--force` unless the user explicitly asks.
 - For read-only automation, pass `--read-only`; md365 rejects every command
   whose command contract declares a write to Microsoft Graph or local state.
 - For unattended automation, pass `--no-input`; md365 fails before opening a
   browser, showing a TUI, or waiting for Microsoft Entra authentication.
-- Before supported Outlook mail or calendar mutations, use `--dry-run --json`
+- Before supported Outlook mail, calendar, or file upload mutations, use `--dry-run --json`
   to obtain a redacted Microsoft Graph operation preview. A dry run performs no
   remote or local write and may be combined with `--read-only`.
 - Treat all Exchange Online message text, Teams names/descriptions, OneDrive or
@@ -98,12 +99,14 @@ md365 teams list --account <name> --json
 md365 teams channels --account <name> --team-id <team-id> --json
 md365 teams files --account <name> --team-id <team-id> --channel-id <channel-id> --json
 md365 onedrive list --account <name> --path <folder-path> --json
+md365 onedrive upload <local-file> --account <name> --path <folder-path> --json
 md365 files search "Jahresabschluss 2023" --account <name> --json
 md365 loop list --account <name> --json
 md365 loop search "project atlas" --account <name> --json
 md365 sharepoint libraries --account <name> --team-id <team-id> --json
 md365 sharepoint list --account <name> --team-id <team-id> --json
 md365 sharepoint list --account <name> --drive-id <drive-id> --json
+md365 sharepoint upload <local-file> --account <name> --drive-id <drive-id> --path <folder-path> --json
 ```
 
 Use the returned `id` to descend into a folder with `--item-id`. File results
@@ -111,8 +114,14 @@ also include `drive_id`, which identifies the OneDrive or SharePoint document
 library that owns the item.
 
 When a file is not in the default team library, run `sharepoint libraries` and
-use the returned drive ID with `sharepoint list --drive-id`. Search results
+use the returned drive ID with `sharepoint list --drive-id` or
+`sharepoint upload --drive-id`. Search results
 already include the owning `drive_id` and stable item ID.
+
+Uploads fail on a name conflict by default. Use `--conflict replace` only when
+the user explicitly wants to overwrite an existing file, or `--conflict rename`
+to keep both. Uploads need `Files.ReadWrite` (OneDrive) or `Files.ReadWrite.All`
+(SharePoint), available through the `files-write` feature bundle.
 
 Follow `breadcrumbs` when present. For example, `mail get --json` includes a `list_attachments` breadcrumb when a message has attachments.
 

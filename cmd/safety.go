@@ -10,6 +10,7 @@ import (
 	"github.com/lcorneliussen/md365/internal/commandmeta"
 	"github.com/lcorneliussen/md365/internal/mail"
 	"github.com/lcorneliussen/md365/internal/output"
+	"github.com/lcorneliussen/md365/internal/storage"
 	"github.com/spf13/cobra"
 )
 
@@ -218,6 +219,51 @@ func buildDryRunPreview(path string, args []string, policy commandmeta.Policy) (
 		preview.Workload = "Outlook calendar"
 		preview.Operation = "delete_event"
 		preview.Operations = []dryRunOperation{{Method: "DELETE", Resource: "/me/events/{id}", Request: map[string]any{"event_id": id, "cached_event_file": file}}}
+	case "onedrive upload", "sharepoint upload":
+		if len(args) != 1 {
+			return dryRunPreview{}, usageError("upload requires exactly one LOCAL_FILE argument")
+		}
+		sharePoint := path == "sharepoint upload"
+		opts, err := uploadOptions(args[0], sharePoint)
+		if err != nil {
+			return dryRunPreview{}, err
+		}
+		if _, err := cfg.GetAccount(storageAccount); err != nil {
+			return dryRunPreview{}, err
+		}
+		request, err := storage.PlanUpload(opts)
+		if err != nil {
+			return dryRunPreview{}, err
+		}
+		preview.Workload = "OneDrive"
+		drive := "/me/drive"
+		if sharePoint {
+			preview.Workload = "SharePoint"
+			switch {
+			case storageDriveID != "":
+				drive = "/drives/{drive-id}"
+				request["drive_id"] = storageDriveID
+			case storageTeamID != "":
+				drive = "/groups/{team-id}/drive"
+				request["team_id"] = storageTeamID
+			default:
+				drive = "/sites/{site-id}/drive"
+				request["site_id"] = storageSiteID
+			}
+		}
+		target := drive + "/root:/{path}:"
+		if _, byID := request["folder_item_id"]; byID {
+			target = drive + "/items/{folder-item-id}:/{name}:"
+		}
+		preview.Operation = "upload_drive_item"
+		preview.Operations = []dryRunOperation{{Method: "PUT", Resource: target + "/content", Request: request}}
+		if request["upload_method"] == "resumable" {
+			preview.Operations = []dryRunOperation{
+				{Method: "POST", Resource: target + "/createUploadSession", Request: request},
+				{Method: "PUT", Resource: "{upload-session-url}", Request: map[string]any{"size_bytes": request["size_bytes"]}},
+			}
+		}
+		preview.Redactions = []string{"content"}
 	default:
 		return dryRunPreview{}, apierr.Policy(fmt.Sprintf("--dry-run is not implemented for md365 %s", path))
 	}
@@ -230,6 +276,9 @@ func commandAccount(path string) string {
 	}
 	if strings.HasPrefix(path, "cal ") {
 		return calAccount
+	}
+	if strings.HasPrefix(path, "onedrive ") || strings.HasPrefix(path, "sharepoint ") {
+		return storageAccount
 	}
 	return ""
 }
