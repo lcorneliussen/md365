@@ -38,34 +38,35 @@ func TestResumableUploadConfirmsLostFinalResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	item := func(id, name, hash string) string {
+	item := func(etag, hash string) string {
 		file := `"file":{"mimeType":"application/pdf"}`
 		if hash != "" {
 			file = fmt.Sprintf(`"file":{"mimeType":"application/pdf","hashes":{"quickXorHash":%q}}`, hash)
 		}
-		return fmt.Sprintf(`{"id":%q,"name":%q,"size":%d,%s}`, id, name, size, file)
+		return fmt.Sprintf(`{"id":"item-1","eTag":%q,"name":"a.pdf","size":%d,%s}`, etag, size, file)
 	}
+	old, uploaded := item("v1", "other"), item("v2", hashes.quickXor)
 	tests := []struct {
-		name         string
-		conflict     ConflictBehavior
-		statusFails  bool
-		lookup       string
-		lookupStatus int
-		wantID       string
-		wantPath     string
+		name        string
+		conflict    ConflictBehavior
+		statusFails bool
+		before      string
+		after       []string
+		confirmed   bool
 	}{
-		{name: "committed", conflict: ConflictFail, lookup: item("item-1", "a.pdf", hashes.quickXor), wantID: "item-1", wantPath: "/me/drive/root:/Docs/a.pdf"},
-		{name: "status unavailable then 404", conflict: ConflictReplace, statusFails: true, lookup: item("item-1", "a.pdf", hashes.quickXor), wantID: "item-1", wantPath: "/me/drive/root:/Docs/a.pdf"},
-		{name: "different content", conflict: ConflictReplace, lookup: item("item-1", "a.pdf", "other")},
-		{name: "absent", conflict: ConflictFail, lookupStatus: http.StatusNotFound, lookup: `{"error":{"message":"missing"}}`},
-		{name: "no hash", conflict: ConflictFail, lookup: item("item-1", "a.pdf", "")},
-		{name: "renamed", conflict: ConflictRename, lookup: `{"value":[` + item("old", "a.pdf", "other") + `,` + item("new", "a 1.pdf", hashes.quickXor) + `]}`, wantID: "new", wantPath: "/me/drive/root:/Docs:/children"},
-		{name: "rename ambiguous", conflict: ConflictRename, lookup: `{"value":[` + item("one", "a.pdf", hashes.quickXor) + `,` + item("two", "a 1.pdf", hashes.quickXor) + `]}`},
+		{name: "committed", conflict: ConflictFail, after: []string{uploaded}, confirmed: true},
+		{name: "status unavailable then 404", conflict: ConflictReplace, statusFails: true, before: old, after: []string{uploaded}, confirmed: true},
+		{name: "replace visible later", conflict: ConflictReplace, before: old, after: []string{old, uploaded}, confirmed: true},
+		{name: "identical file already present", conflict: ConflictReplace, before: item("v1", hashes.quickXor), after: []string{item("v1", hashes.quickXor)}},
+		{name: "different content", conflict: ConflictReplace, before: old, after: []string{item("v2", "other")}},
+		{name: "absent", conflict: ConflictFail, after: []string{""}},
+		{name: "no hash", conflict: ConflictFail, after: []string{item("v2", "")}},
+		{name: "rename is not inferred", conflict: ConflictRename, after: []string{uploaded}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			var base, lookedUp string
-			chunks, statuses := 0, 0
+			var base string
+			chunks, lookups := 0, 0
 			server := useTestGraph(t, func(w http.ResponseWriter, r *http.Request) {
 				io.Copy(io.Discard, r.Body)
 				switch {
@@ -79,7 +80,6 @@ func TestResumableUploadConfirmsLostFinalResponse(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusNotFound)
 				case r.URL.Path == "/session" && r.Method == http.MethodGet:
-					statuses++
 					if test.statusFails {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
@@ -88,17 +88,25 @@ func TestResumableUploadConfirmsLostFinalResponse(t *testing.T) {
 				case r.URL.Path == "/session":
 					w.WriteHeader(http.StatusNotFound)
 				default:
-					lookedUp = r.URL.Path
-					if test.lookupStatus != 0 {
-						w.WriteHeader(test.lookupStatus)
+					if r.URL.Path != "/me/drive/root:/Docs/a.pdf" {
+						t.Errorf("lookup path = %q", r.URL.Path)
 					}
-					fmt.Fprint(w, test.lookup)
+					body := test.before
+					if chunks > 0 {
+						body = test.after[min(lookups, len(test.after)-1)]
+						lookups++
+					}
+					if body == "" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					fmt.Fprint(w, body)
 				}
 			})
 			base = server.URL
 
 			got, err := NewClient("token").UploadMyDriveFile("", "Docs", "a.pdf", bytes.NewReader(payload), size, test.conflict)
-			if test.wantID == "" {
+			if !test.confirmed {
 				e := apierr.As(err)
 				if err == nil || e.Code != apierr.CodeGraph || !strings.Contains(e.Hint, "Check the destination folder") {
 					t.Fatalf("error = %#v", e)
@@ -108,27 +116,15 @@ func TestResumableUploadConfirmsLostFinalResponse(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.ID != test.wantID || got.File == nil || got.File.MimeType != "application/pdf" {
+			if got.ID != "item-1" || got.File == nil || got.File.MimeType != "application/pdf" {
 				t.Fatalf("item = %#v", got)
-			}
-			if lookedUp != test.wantPath {
-				t.Fatalf("lookup path = %q, want %q", lookedUp, test.wantPath)
-			}
-			if statuses != 1 {
-				t.Fatalf("status queries = %d", statuses)
 			}
 		})
 	}
 }
 
-func TestUploadVerificationURLs(t *testing.T) {
+func TestUploadVerificationURL(t *testing.T) {
 	if got := driveItemURL("me/drive", "id", "", "a.pdf"); got != baseURL+"/me/drive/items/id:/a.pdf" {
 		t.Fatalf("item URL = %q", got)
-	}
-	if got := driveChildrenURL("me/drive", "id", ""); got != baseURL+"/me/drive/items/id/children" {
-		t.Fatalf("children URL = %q", got)
-	}
-	if got := driveChildrenURL("me/drive", "", ""); got != baseURL+"/me/drive/root/children" {
-		t.Fatalf("root children URL = %q", got)
 	}
 }

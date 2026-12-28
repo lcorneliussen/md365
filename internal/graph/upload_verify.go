@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/lcorneliussen/md365/internal/apierr"
@@ -18,6 +17,7 @@ import (
 
 type hashedDriveItem struct {
 	DriveItem
+	ETag string `json:"eTag,omitempty"`
 	File *struct {
 		MimeType string `json:"mimeType,omitempty"`
 		Hashes   struct {
@@ -71,50 +71,90 @@ func hashContent(content io.ReaderAt, size int64) (contentHashes, error) {
 	}, nil
 }
 
-// confirmUpload looks for a destination file whose content matches the upload
-// after the outcome of the final upload-session chunk became unknown.
-func (c *Client) confirmUpload(itemURL, childrenURL string, conflict ConflictBehavior, content io.ReaderAt, size int64, cause error) (*DriveItem, error) {
+// uploadVerifier confirms a resumable upload whose final chunk outcome is unknown.
+// It compares the destination with a snapshot taken before that chunk was sent.
+type uploadVerifier struct {
+	client      *Client
+	itemURL     string
+	conflict    ConflictBehavior
+	size        int64
+	prepared    bool
+	snapshotted bool
+	before      *hashedDriveItem
+}
+
+func (v *uploadVerifier) prepare() {
+	if v.prepared {
+		return
+	}
+	v.prepared = true
+	// A renamed upload has an unpredictable name and cannot be told apart
+	// from an identical file that was already in the folder.
+	if v.conflict == ConflictRename {
+		return
+	}
+	before, err := v.lookup()
+	if err != nil {
+		return
+	}
+	v.before, v.snapshotted = before, true
+}
+
+func (v *uploadVerifier) lookup() (*hashedDriveItem, error) {
+	resp, err := v.client.doRequest(http.MethodGet, v.itemURL, nil)
+	if err != nil {
+		if apierr.As(err).Code == apierr.CodeNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var item hashedDriveItem
+	if err := json.Unmarshal(resp, &item); err != nil {
+		return nil, err
+	}
+	if item.ID == "" {
+		return nil, fmt.Errorf("destination lookup did not return a DriveItem")
+	}
+	return &item, nil
+}
+
+func (v *uploadVerifier) changed(item *hashedDriveItem) bool {
+	if v.before == nil || v.before.ID != item.ID {
+		return true
+	}
+	return v.before.ETag != "" && item.ETag != "" && v.before.ETag != item.ETag
+}
+
+func (v *uploadVerifier) confirm(content io.ReaderAt, cause error) (*DriveItem, error) {
 	unknown := &apierr.Error{
 		Code:    apierr.CodeGraph,
 		Message: "Microsoft Graph did not confirm the final upload chunk; the file may have been uploaded",
 		Hint:    "Check the destination folder before retrying the upload",
 		Cause:   cause,
 	}
+	if !v.snapshotted {
+		return nil, unknown
+	}
 	var local *contentHashes
 	for attempt := 1; attempt <= uploadRetries; attempt++ {
-		candidates, err := c.uploadCandidates(itemURL, childrenURL, conflict, size)
-		if err != nil {
-			if !retryableChunk(err) {
-				return nil, unknown
-			}
-		} else {
-			pending := false
-			var matches []hashedDriveItem
-			for _, candidate := range candidates {
-				if !candidate.hasHash() {
-					pending = true
-					continue
+		item, err := v.lookup()
+		if err != nil && !retryableChunk(err) {
+			return nil, unknown
+		}
+		if item != nil && v.changed(item) && item.Size == v.size && item.hasHash() {
+			if local == nil {
+				hashes, err := hashContent(content, v.size)
+				if err != nil {
+					return nil, unknown
 				}
-				if local == nil {
-					hashes, err := hashContent(content, size)
-					if err != nil {
-						return nil, unknown
-					}
-					local = &hashes
-				}
-				if local.matches(candidate) {
-					matches = append(matches, candidate)
-				}
+				local = &hashes
 			}
-			if len(matches) == 1 && !pending {
-				return matches[0].driveItem(), nil
-			}
-			if len(matches) > 1 || (len(candidates) > 0 && !pending) {
-				return nil, unknown
+			if local.matches(*item) {
+				return item.driveItem(), nil
 			}
 		}
 		if attempt < uploadRetries {
-			if err := waitForRetry(c.ctx, 0, attempt); err != nil {
+			if err := waitForRetry(v.client.ctx, 0, attempt); err != nil {
 				return nil, unknown
 			}
 		}
@@ -122,55 +162,8 @@ func (c *Client) confirmUpload(itemURL, childrenURL string, conflict ConflictBeh
 	return nil, unknown
 }
 
-func (c *Client) uploadCandidates(itemURL, childrenURL string, conflict ConflictBehavior, size int64) ([]hashedDriveItem, error) {
-	var items []hashedDriveItem
-	if conflict == ConflictRename {
-		// A renamed upload has an unpredictable name, so scan the folder.
-		const scanLimit = 2000
-		listed, err := listPaged[hashedDriveItem](c, childrenURL+"?$top=999", scanLimit)
-		if err != nil {
-			return nil, err
-		}
-		if len(listed) == scanLimit {
-			return nil, fmt.Errorf("destination folder is too large to verify the upload")
-		}
-		items = listed
-	} else {
-		resp, err := c.doRequest(http.MethodGet, itemURL, nil)
-		if err != nil {
-			if apierr.As(err).Code == apierr.CodeNotFound {
-				return nil, nil
-			}
-			return nil, err
-		}
-		var item hashedDriveItem
-		if err := json.Unmarshal(resp, &item); err != nil {
-			return nil, err
-		}
-		items = []hashedDriveItem{item}
-	}
-	var candidates []hashedDriveItem
-	for _, item := range items {
-		if item.ID != "" && item.File != nil && item.Size == size {
-			candidates = append(candidates, item)
-		}
-	}
-	return candidates, nil
-}
-
 func driveItemURL(prefix, folderItemID, folderPath, fileName string) string {
 	return strings.TrimSuffix(driveItemActionURL(prefix, folderItemID, folderPath, fileName, "content"), ":/content")
-}
-
-func driveChildrenURL(prefix, folderItemID, folderPath string) string {
-	switch {
-	case folderItemID != "":
-		return fmt.Sprintf("%s/%s/items/%s/children", apiRoot(), prefix, url.PathEscape(folderItemID))
-	case folderPath != "":
-		return fmt.Sprintf("%s/%s/root:/%s:/children", apiRoot(), prefix, escapeDrivePath(folderPath))
-	default:
-		return fmt.Sprintf("%s/%s/root/children", apiRoot(), prefix)
-	}
 }
 
 // quickXorHash implements the OneDrive and SharePoint file hash.

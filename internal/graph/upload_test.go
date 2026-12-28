@@ -162,6 +162,10 @@ func newFakeSession(t *testing.T, size int64) *fakeSession {
 			json.NewEncoder(w).Encode(uploadSession{UploadURL: f.server.URL + "/session?tempauth=secret"})
 			return
 		}
+		if r.URL.Path != "/session" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.Header.Get("Authorization") != "" {
 			t.Error("upload session URL must not receive Authorization")
 		}
