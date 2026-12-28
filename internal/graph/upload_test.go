@@ -2,23 +2,39 @@ package graph
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/lcorneliussen/md365/internal/apierr"
 )
 
+func useTestGraph(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	prevBase, prevDelay := apiBaseURL, uploadRetryDelay
+	apiBaseURL, uploadRetryDelay = server.URL, 0
+	t.Cleanup(func() {
+		apiBaseURL, uploadRetryDelay = prevBase, prevDelay
+		server.Close()
+	})
+	return server
+}
+
+const uploadedItemJSON = `{"id":"item-1","name":"invoice.pdf","size":11,"webUrl":"https://example.test/invoice.pdf","file":{"mimeType":"application/pdf"},"parentReference":{"driveId":"drive-1","id":"folder-1","path":"/drive/root:/Invoices"}}`
+
 func TestNormalizeConflictBehavior(t *testing.T) {
-	got, err := NormalizeConflictBehavior("")
-	if err != nil || got != ConflictFail {
-		t.Fatalf("default = %q, err=%v", got, err)
-	}
-	got, err = NormalizeConflictBehavior("Replace")
-	if err != nil || got != ConflictReplace {
-		t.Fatalf("replace = %q, err=%v", got, err)
+	for input, want := range map[string]ConflictBehavior{"": ConflictFail, "fail": ConflictFail, "Replace": ConflictReplace, " rename ": ConflictRename} {
+		got, err := NormalizeConflictBehavior(input)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeConflictBehavior(%q) = %q, %v", input, got, err)
+		}
 	}
 	if _, err := NormalizeConflictBehavior("upsert"); err == nil {
 		t.Fatal("expected invalid conflict error")
@@ -26,168 +42,299 @@ func TestNormalizeConflictBehavior(t *testing.T) {
 }
 
 func TestUploadMethodForSize(t *testing.T) {
-	if UploadMethodForSize(simpleUploadMaxBytes) != "simple" {
-		t.Fatal("4 MiB should use simple upload")
+	if UploadMethodForSize(0) != "simple" || UploadMethodForSize(simpleUploadMaxBytes) != "simple" {
+		t.Fatal("files up to 4 MiB should use simple upload")
 	}
 	if UploadMethodForSize(simpleUploadMaxBytes+1) != "resumable" {
 		t.Fatal("over 4 MiB should use resumable upload")
 	}
-}
-
-func TestDriveItemActionURL(t *testing.T) {
-	root := driveItemContentURL("me/drive", "", "", "invoice.pdf")
-	wantRoot := baseURL + "/me/drive/root:/invoice.pdf:/content"
-	if root != wantRoot {
-		t.Fatalf("root URL = %q, want %q", root, wantRoot)
-	}
-
-	nested := driveItemCreateUploadSessionURL("drives/drive-1", "", "Verwaltung/Buchhaltung/AR 2026", "invoice.pdf")
-	if !strings.Contains(nested, "/drives/drive-1/root:/Verwaltung/Buchhaltung/AR%202026/invoice.pdf:/createUploadSession") {
-		t.Fatalf("nested URL = %q", nested)
-	}
-
-	byID := driveItemContentURL("me/drive", "folder-1", "", "report.pdf")
-	wantID := baseURL + "/me/drive/items/folder-1:/report.pdf:/content"
-	if byID != wantID {
-		t.Fatalf("item URL = %q, want %q", byID, wantID)
+	if uploadChunkSize%(320*1024) != 0 {
+		t.Fatal("chunk size must be a multiple of 320 KiB")
 	}
 }
 
-func TestUploadMyDriveFileSimple(t *testing.T) {
-	var sawURI string
-	var body []byte
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawURI = r.URL.RequestURI()
-		body, _ = io.ReadAll(r.Body)
-		if r.Header.Get("Authorization") != "Bearer token" {
-			t.Fatalf("authorization = %q", r.Header.Get("Authorization"))
-		}
-		if r.Header.Get("Content-Type") != "application/octet-stream" {
-			t.Fatalf("content-type = %q", r.Header.Get("Content-Type"))
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"item-1","name":"invoice.pdf","size":11,"webUrl":"https://example.test/invoice.pdf","file":{"mimeType":"application/pdf"},"parentReference":{"driveId":"drive-1","path":"/drive/root:/Invoices"}}`))
-	}))
-	defer server.Close()
+func TestSimpleUploadTargets(t *testing.T) {
+	client := NewClient("token")
+	tests := []struct {
+		name   string
+		upload func() (*DriveItem, error)
+		want   string
+	}{
+		{"onedrive root", func() (*DriveItem, error) {
+			return client.UploadMyDriveFile("", "", "invoice.pdf", strings.NewReader("hello world"), 11, "")
+		}, "/me/drive/root:/invoice.pdf:/content?@microsoft.graph.conflictBehavior=fail"},
+		{"onedrive folder id", func() (*DriveItem, error) {
+			return client.UploadMyDriveFile("folder-1", "", "a b.pdf", strings.NewReader("hello world"), 11, "Replace")
+		}, "/me/drive/items/folder-1:/a%20b.pdf:/content?@microsoft.graph.conflictBehavior=replace"},
+		{"group", func() (*DriveItem, error) {
+			return client.UploadGroupDriveFile("team-1", "", "/Invoices/", "invoice.pdf", strings.NewReader("hello world"), 11, ConflictRename)
+		}, "/groups/team-1/drive/root:/Invoices/invoice.pdf:/content?@microsoft.graph.conflictBehavior=rename"},
+		{"site", func() (*DriveItem, error) {
+			return client.UploadSiteDriveFile("site-1", "", "Invoices", "invoice.pdf", strings.NewReader("hello world"), 11, ConflictFail)
+		}, "/sites/site-1/drive/root:/Invoices/invoice.pdf:/content?@microsoft.graph.conflictBehavior=fail"},
+		{"drive", func() (*DriveItem, error) {
+			return client.UploadDriveFile("drive-1", "", "TalendosGmbH/Verwaltung/Buchhaltung/AR 2026", "RE#1.pdf", strings.NewReader("hello world"), 11, ConflictFail)
+		}, "/drives/drive-1/root:/TalendosGmbH/Verwaltung/Buchhaltung/AR%202026/RE%231.pdf:/content?@microsoft.graph.conflictBehavior=fail"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var got string
+			useTestGraph(t, func(w http.ResponseWriter, r *http.Request) {
+				got = r.URL.RequestURI()
+				body, _ := io.ReadAll(r.Body)
+				if r.Method != http.MethodPut || string(body) != "hello world" {
+					t.Errorf("request = %s %q", r.Method, body)
+				}
+				if r.Header.Get("Authorization") != "Bearer token" || r.Header.Get("Content-Type") != "application/octet-stream" {
+					t.Errorf("headers = %v", r.Header)
+				}
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, uploadedItemJSON)
+			})
+			item, err := test.upload()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if item.ID != "item-1" || item.WebURL == "" {
+				t.Fatalf("item = %#v", item)
+			}
+			if got != test.want {
+				t.Fatalf("uri = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
 
-	prev := apiBaseURL
-	apiBaseURL = server.URL
-	t.Cleanup(func() { apiBaseURL = prev })
-
-	item, err := NewClient("token").UploadMyDriveFile("", "Invoices", "invoice.pdf", strings.NewReader("hello world"), 11, ConflictFail)
-	if err != nil {
+func TestSimpleUploadEmptyFileAndErrors(t *testing.T) {
+	status, response := http.StatusCreated, uploadedItemJSON
+	useTestGraph(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 || r.Header.Get("Content-Length") != "0" {
+			t.Errorf("content length = %d (%q)", r.ContentLength, r.Header.Get("Content-Length"))
+		}
+		w.WriteHeader(status)
+		fmt.Fprint(w, response)
+	})
+	client := NewClient("token")
+	upload := func() (*DriveItem, error) {
+		return client.UploadMyDriveFile("", "", "empty.txt", bytes.NewReader(nil), 0, ConflictFail)
+	}
+	if _, err := upload(); err != nil {
 		t.Fatal(err)
 	}
-	if item.ID != "item-1" || item.Name != "invoice.pdf" {
-		t.Fatalf("item = %#v", item)
+
+	status, response = http.StatusConflict, `{"error":{"code":"nameAlreadyExists","message":"Name already exists"}}`
+	if _, err := upload(); apierr.As(err).Code != apierr.CodeConflict {
+		t.Fatalf("conflict error = %v", err)
 	}
-	if !strings.Contains(sawURI, "/me/drive/root:/Invoices/invoice.pdf:/content") {
-		t.Fatalf("uri = %q", sawURI)
+	status, response = http.StatusForbidden, ``
+	if _, err := upload(); apierr.As(err).Code != apierr.CodeForbidden {
+		t.Fatalf("forbidden error = %v", err)
 	}
-	if !strings.Contains(sawURI, "conflictBehavior=fail") {
-		t.Fatalf("uri = %q", sawURI)
+	status, response = http.StatusOK, `{}`
+	if _, err := upload(); err == nil {
+		t.Fatal("expected missing DriveItem error")
 	}
-	if string(body) != "hello world" {
-		t.Fatalf("body = %q", body)
+	if _, err := client.UploadMyDriveFile("", "", "x.txt", strings.NewReader("abc"), 2, ConflictFail); err == nil || !strings.Contains(err.Error(), "size changed") {
+		t.Fatalf("size mismatch error = %v", err)
 	}
 }
 
-func TestUploadDriveFileResumable(t *testing.T) {
-	size := int64(simpleUploadMaxBytes + 1)
-	payload := bytes.Repeat([]byte("a"), int(size))
+type fakeSession struct {
+	t          *testing.T
+	server     *httptest.Server
+	created    createUploadSessionRequest
+	path       string
+	ranges     []string
+	received   []byte
+	cancelled  bool
+	onChunk    func(w http.ResponseWriter, r *http.Request, attempt int) bool
+	chunkCount int
+}
 
-	uploadServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newFakeSession(t *testing.T, size int64) *fakeSession {
+	f := &fakeSession{t: t}
+	f.server = useTestGraph(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/createUploadSession") {
+			f.path = r.URL.Path
+			if err := json.NewDecoder(r.Body).Decode(&f.created); err != nil {
+				t.Error(err)
+			}
+			json.NewEncoder(w).Encode(uploadSession{UploadURL: f.server.URL + "/session?tempauth=secret"})
+			return
+		}
 		if r.Header.Get("Authorization") != "" {
-			t.Fatal("upload URL must not receive Authorization")
+			t.Error("upload session URL must not receive Authorization")
 		}
-		wantRange := "bytes 0-" + strconv.FormatInt(size-1, 10) + "/" + strconv.FormatInt(size, 10)
-		if r.Header.Get("Content-Range") != wantRange {
-			t.Fatalf("content-range = %q, want %q", r.Header.Get("Content-Range"), wantRange)
+		switch r.Method {
+		case http.MethodDelete:
+			f.cancelled = true
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case http.MethodGet:
+			json.NewEncoder(w).Encode(uploadSession{NextExpectedRanges: []string{fmt.Sprintf("%d-", len(f.received))}})
+			return
 		}
+		f.chunkCount++
+		if f.onChunk != nil && f.onChunk(w, r, f.chunkCount) {
+			return
+		}
+		header := r.Header.Get("Content-Range")
+		f.ranges = append(f.ranges, header)
 		body, _ := io.ReadAll(r.Body)
-		if int64(len(body)) != size {
-			t.Fatalf("chunk size = %d, want %d", len(body), size)
+		var start, end, total int64
+		fmt.Sscanf(header, "bytes %d-%d/%d", &start, &end, &total)
+		if start != int64(len(f.received)) || end-start+1 != int64(len(body)) || total != size {
+			t.Errorf("unexpected range %q with %d bytes", header, len(body))
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"id":"large-1","name":"large.bin","size":` + strconv.FormatInt(size, 10) + `,"file":{"mimeType":"application/octet-stream"}}`))
-	}))
-	defer uploadServer.Close()
+		f.received = append(f.received, body...)
+		if int64(len(f.received)) == size {
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, uploadedItemJSON)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(uploadSession{NextExpectedRanges: []string{fmt.Sprintf("%d-", len(f.received))}})
+	})
+	return f
+}
 
-	graphServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/createUploadSession") {
-			t.Fatalf("unexpected graph request %s %s", r.Method, r.URL.Path)
-		}
-		if !strings.Contains(r.URL.Path, "/drives/drive-9/root:/Archive/large.bin:/createUploadSession") {
-			t.Fatalf("path = %q", r.URL.Path)
-		}
-		var sessionReq createUploadSessionRequest
-		if err := json.NewDecoder(r.Body).Decode(&sessionReq); err != nil {
-			t.Fatal(err)
-		}
-		if sessionReq.Item.ConflictBehavior != ConflictRename || sessionReq.Item.Name != "large.bin" {
-			t.Fatalf("session item = %#v", sessionReq.Item)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(uploadSession{UploadURL: uploadServer.URL + "/upload"})
-	}))
-	defer graphServer.Close()
-
-	prev := apiBaseURL
-	apiBaseURL = graphServer.URL
-	t.Cleanup(func() { apiBaseURL = prev })
+func TestResumableUploadSendsChunks(t *testing.T) {
+	size := int64(uploadChunkSize + 1234)
+	payload := bytes.Repeat([]byte("abcdefgh"), int(size)/8+1)[:size]
+	session := newFakeSession(t, size)
 
 	item, err := NewClient("token").UploadDriveFile("drive-9", "", "Archive", "large.bin", bytes.NewReader(payload), size, ConflictRename)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if item.ID != "large-1" {
+	if item.ID != "item-1" {
 		t.Fatalf("item = %#v", item)
+	}
+	if session.path != "/drives/drive-9/root:/Archive/large.bin:/createUploadSession" {
+		t.Fatalf("session path = %q", session.path)
+	}
+	if session.created.Item != (uploadSessionItem{ConflictBehavior: ConflictRename, Name: "large.bin"}) {
+		t.Fatalf("session request = %#v", session.created)
+	}
+	want := []string{
+		fmt.Sprintf("bytes 0-%d/%d", uploadChunkSize-1, size),
+		fmt.Sprintf("bytes %d-%d/%d", uploadChunkSize, size-1, size),
+	}
+	if !reflect.DeepEqual(session.ranges, want) {
+		t.Fatalf("ranges = %v, want %v", session.ranges, want)
+	}
+	if !bytes.Equal(session.received, payload) || session.cancelled {
+		t.Fatal("uploaded content mismatch or session cancelled")
+	}
+}
+
+func TestResumableUploadRetriesTransientFailures(t *testing.T) {
+	size := int64(uploadChunkSize + 10)
+	payload := make([]byte, size)
+	session := newFakeSession(t, size)
+	session.onChunk = func(w http.ResponseWriter, r *http.Request, attempt int) bool {
+		if attempt != 2 {
+			return false
+		}
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	}
+	// A plain reader exercises the buffered fallback.
+	if _, err := NewClient("token").UploadMyDriveFile("folder-1", "", "large.bin", io.MultiReader(bytes.NewReader(payload)), size, ConflictFail); err != nil {
+		t.Fatal(err)
+	}
+	if session.path != "/me/drive/items/folder-1:/large.bin:/createUploadSession" {
+		t.Fatalf("session path = %q", session.path)
+	}
+	if session.chunkCount != 3 || int64(len(session.received)) != size {
+		t.Fatalf("chunks = %d, received = %d", session.chunkCount, len(session.received))
+	}
+}
+
+func TestResumableUploadFailuresCancelSession(t *testing.T) {
+	size := int64(simpleUploadMaxBytes + 1)
+	payload := make([]byte, size)
+	tests := []struct {
+		name     string
+		status   int
+		body     string
+		attempts int
+	}{
+		{"conflict", http.StatusConflict, `{"error":{"message":"exists"}}`, 1},
+		{"exhausted retries", http.StatusBadGateway, ``, uploadRetries + 1},
+		{"no progress", http.StatusAccepted, `{"nextExpectedRanges":["0-"]}`, 1},
+		{"missing item", http.StatusAccepted, `{}`, 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := newFakeSession(t, size)
+			session.onChunk = func(w http.ResponseWriter, r *http.Request, attempt int) bool {
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(test.status)
+				fmt.Fprint(w, test.body)
+				return true
+			}
+			_, err := NewClient("token").UploadMyDriveFile("", "", "large.bin", bytes.NewReader(payload), size, ConflictFail)
+			if err == nil {
+				t.Fatal("expected upload failure")
+			}
+			if session.chunkCount != test.attempts || !session.cancelled {
+				t.Fatalf("attempts = %d, cancelled = %v", session.chunkCount, session.cancelled)
+			}
+		})
+	}
+}
+
+func TestUploadSessionValidation(t *testing.T) {
+	response := `{}`
+	useTestGraph(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, response) })
+	size := int64(simpleUploadMaxBytes + 1)
+	for _, body := range []string{`{}`, `{"uploadUrl":"ftp://example.test/x"}`, `not json`} {
+		response = body
+		if _, err := NewClient("token").UploadMyDriveFile("", "", "large.bin", bytes.NewReader(nil), size, ConflictFail); err == nil {
+			t.Fatalf("expected failure for %s", body)
+		}
+	}
+}
+
+func TestUploadNetworkErrorHidesSessionURL(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	_, err := NewClient("token").doUpload(context.Background(), http.MethodPut, server.URL+"/?tempauth=secret", []byte("x"), nil)
+	if err == nil || strings.Contains(apierr.As(err).Cause.Error(), "secret") {
+		t.Fatalf("error = %v", err)
 	}
 }
 
 func TestUploadValidation(t *testing.T) {
 	client := NewClient("token")
-	if _, err := client.UploadDriveFile("", "", "", "file.txt", strings.NewReader("data"), 4, ConflictFail); err == nil {
-		t.Fatal("expected missing drive ID error")
+	data := func() io.Reader { return strings.NewReader("data") }
+	cases := map[string]func() (*DriveItem, error){
+		"drive": func() (*DriveItem, error) { return client.UploadDriveFile("", "", "", "f", data(), 4, ConflictFail) },
+		"group": func() (*DriveItem, error) {
+			return client.UploadGroupDriveFile("", "", "", "f", data(), 4, ConflictFail)
+		},
+		"site": func() (*DriveItem, error) {
+			return client.UploadSiteDriveFile("", "", "", "f", data(), 4, ConflictFail)
+		},
+		"empty":     func() (*DriveItem, error) { return client.UploadMyDriveFile("", "", "", data(), 4, ConflictFail) },
+		"slash":     func() (*DriveItem, error) { return client.UploadMyDriveFile("", "", "a/b", data(), 4, ConflictFail) },
+		"backslash": func() (*DriveItem, error) { return client.UploadMyDriveFile("", "", `a\b`, data(), 4, ConflictFail) },
+		"dotdot":    func() (*DriveItem, error) { return client.UploadMyDriveFile("", "", "..", data(), 4, ConflictFail) },
+		"folder": func() (*DriveItem, error) {
+			return client.UploadMyDriveFile("", "a/../b", "f", data(), 4, ConflictFail)
+		},
+		"content":  func() (*DriveItem, error) { return client.UploadMyDriveFile("", "", "f", nil, 4, ConflictFail) },
+		"size":     func() (*DriveItem, error) { return client.UploadMyDriveFile("", "", "f", data(), -1, ConflictFail) },
+		"conflict": func() (*DriveItem, error) { return client.UploadMyDriveFile("", "", "f", data(), 4, "upsert") },
+		"both": func() (*DriveItem, error) {
+			return client.UploadMyDriveFile("id", "path", "f", data(), 4, ConflictFail)
+		},
 	}
-	if _, err := client.UploadMyDriveFile("", "", "a/b.txt", strings.NewReader("data"), 4, ConflictFail); err == nil {
-		t.Fatal("expected path separator error")
-	}
-	if _, err := client.UploadMyDriveFile("folder", "path", "file.txt", strings.NewReader("data"), 4, ConflictFail); err == nil {
-		t.Fatal("expected mutually exclusive folder selectors")
-	}
-}
-
-func TestIncompleteUploadDetection(t *testing.T) {
-	if !incompleteUpload([]byte(`{"nextExpectedRanges":["5-"]}`)) {
-		t.Fatal("expected incomplete upload")
-	}
-	if incompleteUpload([]byte(`{"id":"item-1","name":"done.bin"}`)) {
-		t.Fatal("complete DriveItem should not look incomplete")
-	}
-}
-
-func TestSimpleUploadHelperStillParsesConflictQuery(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"item-9","name":"note.txt","size":4,"file":{"mimeType":"text/plain"}}`))
-	}))
-	defer server.Close()
-
-	reqURL := server.URL + "/drives/drive-1/root:/Verwaltung/Buchhaltung/AR%202026/note.txt:/content?@microsoft.graph.conflictBehavior=rename"
-	resp, err := NewClient("token").doUploadRequest(http.MethodPut, reqURL, strings.NewReader("note"), map[string]string{
-		"Content-Type":   "application/octet-stream",
-		"Content-Length": strconv.Itoa(4),
-	}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	item, err := parseDriveItemResponse(resp, "upload")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if item.ID != "item-9" {
-		t.Fatalf("item = %#v", item)
+	for name, run := range cases {
+		if _, err := run(); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
 	}
 }

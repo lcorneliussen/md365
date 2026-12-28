@@ -144,7 +144,7 @@ md365 sharepoint list --account work --team-id <team-id>
 md365 sharepoint list --account work --site-id <site-id> --path "Projects/Current"
 md365 sharepoint list --account work --drive-id <drive-id>
 md365 sharepoint upload ./invoice.pdf --account work --drive-id <drive-id> \
-  --path "Verwaltung/Buchhaltung/AR 2026"
+  --path "TalendosGmbH/Verwaltung/Buchhaltung/AR 2026"
 
 md365 mail send --account work \         # Send mail via API
   --to "colleague@company.com" \
@@ -162,9 +162,9 @@ md365 auth status                        # Token status
 library. Use `sharepoint libraries` to discover additional libraries such as
 `Datenraum`, then pass the returned ID to `sharepoint list --drive-id` or
 `sharepoint upload --drive-id`. Folder destinations use `--path` from the
-library root (for example `Verwaltung/Buchhaltung/AR 2026`) or `--item-id`.
+library root (for example `TalendosGmbH/Verwaltung/Buchhaltung/AR 2026`) or `--item-id`.
 `onedrive upload` and `sharepoint upload` send files through Microsoft Graph
-(simple PUT under 4 MiB, resumable upload session above that). `--conflict`
+(a simple PUT up to 4 MiB, a resumable upload session above that). `--conflict`
 defaults to `fail`; `replace` and `rename` are also supported. These write
 commands need `Files.ReadWrite` (OneDrive) or `Files.ReadWrite.All`
 (SharePoint); grant them with
@@ -211,7 +211,7 @@ command execution:
   local synchronized state; downloading attachments (`mail attachments --download`)
   is allowed because it performs only local writes, not mailbox mutations;
 - `--no-input` prevents browser, TUI, and Microsoft Entra authentication waits;
-- `--dry-run` validates supported Outlook mail and calendar mutations and emits
+- `--dry-run` validates supported Outlook mail, calendar, and file upload mutations and emits
   a redacted Graph operation preview without performing remote or local writes.
 
 `--read-only --dry-run` is valid because the preview does not mutate state.

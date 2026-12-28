@@ -10,16 +10,19 @@ import (
 )
 
 var (
-	storageAccount     string
-	storagePath        string
-	storageItemID      string
-	storageTeamID      string
-	storageSiteID      string
-	storageDriveID     string
-	storageLimit       int
-	filesSearchLimit   int
+	storageAccount    string
+	storagePath       string
+	storageItemID     string
+	storageTeamID     string
+	storageSiteID     string
+	storageDriveID    string
+	storageLimit      int
+	filesSearchLimit  int
 	storageConflict   string
 	storageRemoteName string
+
+	uploadOneDrive   = storage.UploadOneDrive
+	uploadSharePoint = storage.UploadSharePoint
 )
 
 var filesCmd = &cobra.Command{
@@ -107,22 +110,15 @@ from the drive root, or --item-id for a stable folder item ID. Files larger
 than 4 MiB use a Microsoft Graph upload session automatically.
 
 Conflict handling defaults to fail. Use --conflict replace or rename to
-overwrite or keep both files when the remote name already exists.`,
-	Args: cobra.ExactArgs(1),
+overwrite or keep both files when the remote name already exists.
+Requires the Files.ReadWrite delegated permission.`,
+	Args: uploadArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if storageAccount == "" {
-			return usageError("--account is required")
+		opts, err := uploadOptions(args[0], false)
+		if err != nil {
+			return err
 		}
-		if storagePath != "" && storageItemID != "" {
-			return usageError("--path and --item-id are mutually exclusive")
-		}
-		uploaded, err := storage.UploadOneDrive(cfg, storageAccount, storage.UploadOptions{
-			LocalPath:  args[0],
-			FolderPath: storagePath,
-			FolderID:   storageItemID,
-			RemoteName: storageRemoteName,
-			Conflict:   storageConflict,
-		})
+		uploaded, err := uploadOneDrive(cfg, storageAccount, opts)
 		if err != nil {
 			return err
 		}
@@ -226,16 +222,40 @@ var sharePointUploadCmd = &cobra.Command{
 Choose exactly one library selector: --team-id or --site-id for the default
 library, or --drive-id for a specific library returned by
 "sharepoint libraries". Destination folder defaults to the library root.
-Use --path for a folder path such as "Verwaltung/Buchhaltung/AR 2026", or
---item-id for a stable folder item ID.
+Use --path for a folder path from the library root, such as
+"TalendosGmbH/Verwaltung/Buchhaltung/AR 2026", or --item-id for a
+stable folder item ID.
 
 Files larger than 4 MiB use a Microsoft Graph upload session automatically.
-Conflict handling defaults to fail.`,
-	Args: cobra.ExactArgs(1),
+Conflict handling defaults to fail. Use --conflict replace or rename to
+overwrite or keep both files when the remote name already exists.
+Requires the Files.ReadWrite.All delegated permission.`,
+	Args: uploadArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if storageAccount == "" {
-			return usageError("--account is required")
+		opts, err := uploadOptions(args[0], true)
+		if err != nil {
+			return err
 		}
+		uploaded, err := uploadSharePoint(cfg, storageAccount, storageTeamID, storageSiteID, storageDriveID, opts)
+		if err != nil {
+			return err
+		}
+		return writeUploadResult(cmd, uploaded, "sharepoint")
+	},
+}
+
+func uploadArgs(cmd *cobra.Command, args []string) error {
+	if len(args) != 1 {
+		return usageError("upload requires exactly one LOCAL_FILE argument")
+	}
+	return nil
+}
+
+func uploadOptions(localPath string, sharePoint bool) (storage.UploadOptions, error) {
+	if storageAccount == "" {
+		return storage.UploadOptions{}, usageError("--account is required")
+	}
+	if sharePoint {
 		selectors := 0
 		for _, value := range []string{storageTeamID, storageSiteID, storageDriveID} {
 			if value != "" {
@@ -243,23 +263,19 @@ Conflict handling defaults to fail.`,
 			}
 		}
 		if selectors != 1 {
-			return usageError("choose exactly one of --team-id, --site-id, or --drive-id")
+			return storage.UploadOptions{}, usageError("choose exactly one of --team-id, --site-id, or --drive-id")
 		}
-		if storagePath != "" && storageItemID != "" {
-			return usageError("--path and --item-id are mutually exclusive")
-		}
-		uploaded, err := storage.UploadSharePoint(cfg, storageAccount, storageTeamID, storageSiteID, storageDriveID, storage.UploadOptions{
-			LocalPath:  args[0],
-			FolderPath: storagePath,
-			FolderID:   storageItemID,
-			RemoteName: storageRemoteName,
-			Conflict:   storageConflict,
-		})
-		if err != nil {
-			return err
-		}
-		return writeUploadResult(cmd, uploaded, "sharepoint")
-	},
+	}
+	if storagePath != "" && storageItemID != "" {
+		return storage.UploadOptions{}, usageError("--path and --item-id are mutually exclusive")
+	}
+	return storage.UploadOptions{
+		LocalPath:  localPath,
+		FolderPath: storagePath,
+		FolderID:   storageItemID,
+		RemoteName: storageRemoteName,
+		Conflict:   storageConflict,
+	}, nil
 }
 
 func printSearchResults(cmd *cobra.Command, values []storage.SearchResultInfo) {
@@ -304,36 +320,56 @@ func addStorageUploadFlags(cmd *cobra.Command) {
 
 func writeUploadResult(cmd *cobra.Command, uploaded *storage.UploadInfo, source string) error {
 	if writer.IsHuman() {
-		detail := uploaded.Type
-		if uploaded.Size > 0 {
-			detail = fmt.Sprintf("%s, %d bytes", detail, uploaded.Size)
-		}
-		fmt.Fprintf(cmd.OutOrStdout(), "Uploaded %s  [%s]\n", uploaded.Name, detail)
-		fmt.Fprintf(cmd.OutOrStdout(), "  item: %s", uploaded.ID)
+		out := cmd.OutOrStdout()
+		fmt.Fprintf(out, "Uploaded %s  [%s, %d bytes]\n", uploaded.Name, uploaded.Type, uploaded.Size)
+		fmt.Fprintf(out, "  item: %s", uploaded.ID)
 		if uploaded.DriveID != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "  drive: %s", uploaded.DriveID)
+			fmt.Fprintf(out, "  drive: %s", uploaded.DriveID)
 		}
-		fmt.Fprintln(cmd.OutOrStdout())
+		fmt.Fprintln(out)
+		if uploaded.Path != "" {
+			fmt.Fprintf(out, "  path: %s\n", uploaded.Path)
+		}
 		if uploaded.WebURL != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "  url: %s\n", uploaded.WebURL)
+			fmt.Fprintf(out, "  url: %s\n", uploaded.WebURL)
 		}
-		if uploaded.ParentPath != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "  path: %s\n", uploaded.ParentPath)
-		}
-		fmt.Fprintf(cmd.OutOrStdout(), "  method: %s  conflict: %s\n", uploaded.UploadMethod, uploaded.ConflictBehavior)
+		fmt.Fprintf(out, "  method: %s  conflict: %s\n", uploaded.UploadMethod, uploaded.ConflictBehavior)
 		return nil
 	}
 	return writeOK(uploaded,
-		output.WithSummary(fmt.Sprintf("uploaded %s (%d bytes)", uploaded.Name, uploaded.Size)),
+		output.WithSummary(fmt.Sprintf("uploaded 1 file (%d bytes)", uploaded.Size)),
 		output.WithMeta("source", "graph"),
 		output.WithMeta("storage", source),
 		output.WithMeta("upload_method", uploaded.UploadMethod),
-		output.WithBreadcrumbs(output.Breadcrumb{
-			Action:      "browse_folder",
-			Command:     "md365 " + source + " list --account <name> --item-id <parent-folder-id>",
-			Description: "List the destination folder after upload",
-		}),
+		output.WithBreadcrumbs(uploadBreadcrumbs(uploaded, source)...),
 	)
+}
+
+func uploadBreadcrumbs(uploaded *storage.UploadInfo, source string) []output.Breadcrumb {
+	orPlaceholder := func(value, placeholder string) string {
+		if value == "" {
+			return placeholder
+		}
+		return value
+	}
+	command := fmt.Sprintf("md365 %s list --account %s", source, uploaded.Account)
+	if source == "sharepoint" {
+		command += " --drive-id " + orPlaceholder(uploaded.DriveID, "<drive-id>")
+	}
+	command += " --item-id " + orPlaceholder(uploaded.ParentID, "<parent-folder-id>") + " --json"
+	breadcrumbs := []output.Breadcrumb{{
+		Action:      "browse_folder",
+		Command:     command,
+		Description: "List the destination folder after upload",
+	}}
+	if uploaded.WebURL != "" {
+		breadcrumbs = append(breadcrumbs, output.Breadcrumb{
+			Action:      "open_in_browser",
+			Command:     uploaded.WebURL,
+			Description: "Open the uploaded file in Microsoft 365",
+		})
+	}
+	return breadcrumbs
 }
 
 func writeStorageItems(cmd *cobra.Command, values []storage.ItemInfo, source string, options ...output.ResponseOption) error {

@@ -69,7 +69,7 @@ var features = []Feature{
 	{Name: "calendar", Description: "Read and manage calendar events", Commands: []string{"cal list", "cal create", "cal delete"}},
 	{Name: "teams-read", Description: "Browse teams, channels, and channel files", Commands: []string{"teams list", "teams channels", "teams files"}},
 	{Name: "files-read", Description: "Search and browse OneDrive, SharePoint, and Microsoft Loop files", Commands: []string{"onedrive list", "sharepoint list", "sharepoint libraries", "files search", "loop search"}},
-	{Name: "files-write", Description: "Upload files to OneDrive and SharePoint document libraries", Commands: []string{"onedrive upload", "sharepoint upload"}},
+	{Name: "files-write", Description: "Search, browse, and upload OneDrive and SharePoint files", Commands: []string{"onedrive list", "onedrive upload", "sharepoint list", "sharepoint libraries", "sharepoint upload", "files search"}},
 	{Name: "loop-read", Description: "Discover Microsoft Loop components visible to Microsoft Search", Commands: []string{"loop search"}},
 	{Name: "sync", Description: "Sync calendars and contacts", Commands: []string{"sync"}},
 }

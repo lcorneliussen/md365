@@ -1,22 +1,29 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/lcorneliussen/md365/internal/apierr"
 	"github.com/lcorneliussen/md365/internal/config"
 	"github.com/lcorneliussen/md365/internal/graph"
 )
 
+var uploadClientFor = clientFor
+
 // UploadInfo describes a file uploaded to OneDrive or SharePoint.
 type UploadInfo struct {
 	ItemInfo
+	ParentID         string `json:"parent_id,omitempty"`
+	Path             string `json:"path,omitempty" untrusted:"onedrive_sharepoint,drive_item"`
 	ConflictBehavior string `json:"conflict_behavior"`
 	UploadMethod     string `json:"upload_method"`
 	LocalPath        string `json:"local_path"`
-	RemoteName       string `json:"remote_name"`
 }
 
 // UploadOptions controls a local-file upload into a Drive.
@@ -35,13 +42,13 @@ func UploadOneDrive(cfg *config.Config, account string, opts UploadOptions) (*Up
 	}
 	defer prepared.file.Close()
 
-	client, err := clientFor(cfg, account)
+	client, err := uploadClientFor(cfg, account)
 	if err != nil {
 		return nil, err
 	}
 	item, err := client.UploadMyDriveFile(prepared.folderID, prepared.folderPath, prepared.remoteName, prepared.file, prepared.size, prepared.conflict)
 	if err != nil {
-		return nil, err
+		return nil, uploadError(err, account, "onedrive upload", "Files.ReadWrite", prepared.conflict)
 	}
 	return newUploadInfo(account, prepared, item), nil
 }
@@ -54,7 +61,7 @@ func UploadSharePoint(cfg *config.Config, account, teamID, siteID, driveID strin
 		}
 	}
 	if selectors != 1 {
-		return nil, fmt.Errorf("choose exactly one of --team-id, --site-id, or --drive-id")
+		return nil, apierr.Usage("choose exactly one of --team-id, --site-id, or --drive-id")
 	}
 
 	prepared, err := prepareUpload(opts)
@@ -63,7 +70,7 @@ func UploadSharePoint(cfg *config.Config, account, teamID, siteID, driveID strin
 	}
 	defer prepared.file.Close()
 
-	client, err := clientFor(cfg, account)
+	client, err := uploadClientFor(cfg, account)
 	if err != nil {
 		return nil, err
 	}
@@ -78,9 +85,29 @@ func UploadSharePoint(cfg *config.Config, account, teamID, siteID, driveID strin
 		item, err = client.UploadSiteDriveFile(siteID, prepared.folderID, prepared.folderPath, prepared.remoteName, prepared.file, prepared.size, prepared.conflict)
 	}
 	if err != nil {
-		return nil, err
+		return nil, uploadError(err, account, "sharepoint upload", "Files.ReadWrite.All", prepared.conflict)
 	}
-	return newUploadInfo(account, prepared, item), nil
+	info := newUploadInfo(account, prepared, item)
+	if info.DriveID == "" {
+		info.DriveID = driveID
+	}
+	return info, nil
+}
+
+func uploadError(err error, account, command, scope string, conflict graph.ConflictBehavior) error {
+	var graphErr *apierr.Error
+	if !errors.As(err, &graphErr) || graphErr.Hint != "" {
+		return err
+	}
+	switch graphErr.Code {
+	case apierr.CodeConflict:
+		if conflict == graph.ConflictFail {
+			graphErr.Hint = "Use --conflict replace to overwrite the existing file or --conflict rename to keep both"
+		}
+	case apierr.CodeForbidden:
+		graphErr.Hint = fmt.Sprintf("Uploads need %s. Grant it with: md365 auth login --account %s --command %q", scope, account, command)
+	}
+	return err
 }
 
 type preparedUpload struct {
@@ -95,44 +122,56 @@ type preparedUpload struct {
 }
 
 func prepareUpload(opts UploadOptions) (*preparedUpload, error) {
-	localPath := strings.TrimSpace(opts.LocalPath)
-	if localPath == "" {
-		return nil, fmt.Errorf("local file path is required")
+	localPath := opts.LocalPath
+	if strings.TrimSpace(localPath) == "" {
+		return nil, apierr.Usage("local file path is required")
 	}
-	if opts.FolderID != "" && strings.Trim(opts.FolderPath, "/") != "" {
-		return nil, fmt.Errorf("--path and --item-id are mutually exclusive")
+	folderID := strings.TrimSpace(opts.FolderID)
+	if opts.FolderID != "" && opts.FolderPath != "" {
+		return nil, apierr.Usage("--path and --item-id are mutually exclusive")
 	}
-
+	folderPath, err := graph.NormalizeUploadFolderPath(opts.FolderPath)
+	if err != nil {
+		return nil, apierr.Usage(err.Error())
+	}
 	conflict, err := graph.NormalizeConflictBehavior(opts.Conflict)
 	if err != nil {
-		return nil, err
+		return nil, apierr.Usage(err.Error())
 	}
 
 	info, err := os.Stat(localPath)
 	if err != nil {
-		return nil, fmt.Errorf("local file: %w", err)
+		return nil, localFileError(localPath, err)
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("local path %q is a directory", localPath)
+	if err := checkUploadable(localPath, info); err != nil {
+		return nil, err
 	}
 
-	remoteName := strings.TrimSpace(opts.RemoteName)
+	remoteName := opts.RemoteName
 	if remoteName == "" {
 		remoteName = filepath.Base(localPath)
 	}
-	if remoteName == "." || remoteName == string(filepath.Separator) {
-		return nil, fmt.Errorf("remote file name is required")
+	if err := graph.ValidateUploadFileName(remoteName); err != nil {
+		return nil, apierr.Usage(err.Error())
 	}
 
 	file, err := os.Open(localPath)
 	if err != nil {
-		return nil, fmt.Errorf("open local file: %w", err)
+		return nil, localFileError(localPath, err)
+	}
+	info, err = file.Stat()
+	if err == nil {
+		err = checkUploadable(localPath, info)
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
 	}
 
 	return &preparedUpload{
 		localPath:  localPath,
-		folderPath: strings.Trim(opts.FolderPath, "/"),
-		folderID:   strings.TrimSpace(opts.FolderID),
+		folderPath: folderPath,
+		folderID:   folderID,
 		remoteName: remoteName,
 		conflict:   conflict,
 		file:       file,
@@ -141,15 +180,53 @@ func prepareUpload(opts UploadOptions) (*preparedUpload, error) {
 	}, nil
 }
 
+func localFileError(localPath string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return &apierr.Error{Code: apierr.CodeNotFound, Message: fmt.Sprintf("local file %q not found", localPath), Cause: err}
+	}
+	return fmt.Errorf("local file: %w", err)
+}
+
+func checkUploadable(localPath string, info fs.FileInfo) error {
+	if info.IsDir() {
+		return apierr.Usage(fmt.Sprintf("local path %q is a directory", localPath))
+	}
+	if !info.Mode().IsRegular() {
+		return apierr.Usage(fmt.Sprintf("local path %q is not a regular file", localPath))
+	}
+	return nil
+}
+
 func newUploadInfo(account string, prepared *preparedUpload, item *graph.DriveItem) *UploadInfo {
-	info := convertItem(account, *item)
-	return &UploadInfo{
-		ItemInfo:         info,
+	info := &UploadInfo{
+		ItemInfo:         convertItem(account, *item),
+		ParentID:         prepared.folderID,
 		ConflictBehavior: string(prepared.conflict),
 		UploadMethod:     prepared.method,
 		LocalPath:        prepared.localPath,
-		RemoteName:       prepared.remoteName,
 	}
+	if item.ParentReference != nil && item.ParentReference.ID != "" {
+		info.ParentID = item.ParentReference.ID
+	}
+	info.Path = uploadedPath(info.ParentPath, info.Name, prepared)
+	return info
+}
+
+// uploadedPath returns the uploaded file's path from the drive root.
+func uploadedPath(parentPath, name string, prepared *preparedUpload) string {
+	folder := prepared.folderPath
+	if _, rest, ok := strings.Cut(parentPath, "root:"); ok {
+		folder = strings.Trim(rest, "/")
+		if decoded, err := url.PathUnescape(folder); err == nil {
+			folder = decoded
+		}
+	} else if prepared.folderID != "" {
+		return ""
+	}
+	if folder == "" {
+		return "/" + name
+	}
+	return "/" + folder + "/" + name
 }
 
 // PlanUpload validates upload inputs without contacting Microsoft Graph.
@@ -160,21 +237,18 @@ func PlanUpload(opts UploadOptions) (map[string]any, error) {
 	}
 	defer prepared.file.Close()
 
-	destination := prepared.remoteName
-	if prepared.folderID != "" {
-		destination = prepared.folderID + "/" + prepared.remoteName
-	} else if prepared.folderPath != "" {
-		destination = prepared.folderPath + "/" + prepared.remoteName
-	}
-
-	return map[string]any{
+	plan := map[string]any{
 		"local_path":        prepared.localPath,
 		"remote_name":       prepared.remoteName,
-		"destination":       destination,
-		"folder_path":       prepared.folderPath,
-		"folder_item_id":    prepared.folderID,
 		"size_bytes":        prepared.size,
 		"conflict_behavior": string(prepared.conflict),
 		"upload_method":     prepared.method,
-	}, nil
+	}
+	if prepared.folderID != "" {
+		plan["folder_item_id"] = prepared.folderID
+	} else {
+		plan["folder_path"] = prepared.folderPath
+		plan["destination"] = uploadedPath("", prepared.remoteName, prepared)
+	}
+	return plan, nil
 }

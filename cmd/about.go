@@ -49,9 +49,9 @@ var aboutCmd = &cobra.Command{
 		fmt.Fprintln(out, "  mail list --search is for folder-aware, shared/delegated, or personal mailbox queries.")
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, "Writes:")
-		fmt.Fprintln(out, "  Creating/deleting calendar events and sending mail always go through Graph.")
+		fmt.Fprintln(out, "  Creating/deleting calendar events, sending mail, and uploading files always go through Graph.")
 		fmt.Fprintln(out, "  Cross-tenant recipient checks use configured account domains before writes.")
-		fmt.Fprintln(out, "  Use --read-only to block writes and --dry-run to preview supported Outlook mutations.")
+		fmt.Fprintln(out, "  Use --read-only to block writes and --dry-run to preview supported Outlook mutations and file uploads.")
 		fmt.Fprintln(out, "  Use --no-input for unattended execution without browser, TUI, or authentication waits.")
 		fmt.Fprintln(out, "  Use --wrap-untrusted --sanitize-content when remote Microsoft 365 text is passed to an AI agent.")
 		fmt.Fprintln(out)
@@ -84,7 +84,7 @@ var aboutCmd = &cobra.Command{
 		fmt.Fprintln(out, "  md365 sharepoint libraries --account <name> --team-id <id>")
 		fmt.Fprintln(out, "  md365 sharepoint list --account <name> --team-id <id>")
 		fmt.Fprintln(out, "  md365 sharepoint list --account <name> --drive-id <id>")
-		fmt.Fprintln(out, "  md365 sharepoint upload ./invoice.pdf --account <name> --drive-id <id> --path \"Verwaltung/Buchhaltung/AR 2026\"")
+		fmt.Fprintln(out, "  md365 sharepoint upload ./invoice.pdf --account <name> --drive-id <id> --path \"TalendosGmbH/Verwaltung/Buchhaltung/AR 2026\"")
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, "Agent interface:")
 		fmt.Fprintln(out, "  Use --json for stable envelopes with ok, data, summary, meta, and breadcrumbs.")
@@ -145,7 +145,7 @@ func newAboutInfo() aboutInfo {
 			"md365 sharepoint libraries --account <name> --team-id <id>",
 			"md365 sharepoint list --account <name> --team-id <id>",
 			"md365 sharepoint list --account <name> --drive-id <id>",
-			"md365 sharepoint upload ./invoice.pdf --account <name> --drive-id <id> --path \"Verwaltung/Buchhaltung/AR 2026\"",
+			"md365 sharepoint upload ./invoice.pdf --account <name> --drive-id <id> --path \"TalendosGmbH/Verwaltung/Buchhaltung/AR 2026\"",
 		},
 	}
 }

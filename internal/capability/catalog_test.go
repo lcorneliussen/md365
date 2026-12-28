@@ -100,8 +100,8 @@ func TestResolveFilesWriteFeature(t *testing.T) {
 	if !reflect.DeepEqual(plan.Scopes, want) {
 		t.Fatalf("scopes = %#v, want %#v", plan.Scopes, want)
 	}
-	if len(plan.Commands) != 2 {
-		t.Fatalf("commands = %d, want 2", len(plan.Commands))
+	if len(plan.Commands) != 6 {
+		t.Fatalf("commands = %d, want 6", len(plan.Commands))
 	}
 	command, ok := findCommand("onedrive upload")
 	if !ok || !Allowed(command, []string{"Files.ReadWrite"}) {
